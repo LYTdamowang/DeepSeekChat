@@ -14,9 +14,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,6 +44,7 @@ fun ChatInputBar(
     enabled: Boolean = true,
     attachedFileName: String? = null,
     onRemoveAttachment: (() -> Unit)? = null,
+    onSaveAttachmentToKb: (() -> Unit)? = null,
     onTap: (() -> Unit)? = null,
     onFocused: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -86,6 +88,20 @@ fun ChatInputBar(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(Modifier.width(4.dp))
+                    if (onSaveAttachmentToKb != null) {
+                        IconButton(
+                            onClick = onSaveAttachmentToKb,
+                            modifier = Modifier.size(18.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.BookmarkAdd,
+                                contentDescription = "存入知识库",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
                     IconButton(
                         onClick = { onRemoveAttachment?.invoke() },
                         modifier = Modifier.size(18.dp)
@@ -160,7 +176,7 @@ fun ChatInputBar(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isStreaming) Icons.Default.Stop else Icons.Filled.Send,
+                        imageVector = if (isStreaming) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
                         contentDescription = if (isStreaming) "停止" else "发送",
                         tint = if (isStreaming)
                             MaterialTheme.colorScheme.onErrorContainer

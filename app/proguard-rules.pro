@@ -24,3 +24,12 @@
 # Coroutines
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.android.AndroidDispatcherFactory {}
+
+# PDFBox optional dependencies
+-dontwarn com.gemalto.jp2.JP2Decoder
+-dontwarn org.slf4j.impl.StaticLoggerBinder
+
+# Workaround for lifecycle-runtime-compose 2.8.2 ProGuard rule typo (ProvidableCompositionLocal[])
+-keep class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
+    public static androidx.compose.runtime.ProvidableCompositionLocal getLocalLifecycleOwner();
+}

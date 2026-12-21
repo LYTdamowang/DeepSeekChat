@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Room
 import com.deepseekchat.data.local.AppDatabase
 import com.deepseekchat.data.local.dao.ConversationDao
+import com.deepseekchat.data.local.dao.KnowledgeDao
+import com.deepseekchat.data.local.dao.MemoryDao
 import com.deepseekchat.data.local.dao.MessageDao
 import com.deepseekchat.util.ReasoningStorage
 import com.deepseekchat.util.SettingsManager
@@ -31,6 +33,7 @@ object AppModule {
             AppDatabase::class.java,
             "deepseek_chat_tree.db"
         )
+            .addMigrations(AppDatabase.MIGRATION_1_2)
             .setTransactionExecutor(java.util.concurrent.Executors.newSingleThreadExecutor())
             .setQueryExecutor(java.util.concurrent.Executors.newSingleThreadExecutor())
             .build()
@@ -41,6 +44,12 @@ object AppModule {
 
     @Provides
     fun provideMessageDao(db: AppDatabase): MessageDao = db.messageDao()
+
+    @Provides
+    fun provideKnowledgeDao(db: AppDatabase): KnowledgeDao = db.knowledgeDao()
+
+    @Provides
+    fun provideMemoryDao(db: AppDatabase): MemoryDao = db.memoryDao()
 
     @Provides
     @Singleton

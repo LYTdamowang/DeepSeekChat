@@ -20,5 +20,6 @@ data class MessageEntity(
     val contentId: String? = null,
     val preview: String = "",
     val branchIndex: Int = 0,
-    val storageType: String = "inline"
+    val storageType: String = "inline",
+    val model: String? = null
 )

@@ -67,6 +67,24 @@ class SessionRepository @Inject constructor(
             messageDao.getActivePathRowsOnce(conversationId).toMessages(lazy = false)
         }
 
+    suspend fun getMessagesUpToNode(conversationId: String, nodeId: String): List<MessageEntity> =
+        withContext(Dispatchers.IO) {
+            messageDao.getPathToNodeRows(conversationId, nodeId).toMessages(lazy = false)
+        }
+
+    fun observeReachableRows(conversationId: String): Flow<List<MessageNodeRow>> =
+        messageDao.getReachableRowsFlow(conversationId)
+
+    suspend fun getActivePathNodeIds(conversationId: String): Set<String> =
+        withContext(Dispatchers.IO) {
+            messageDao.getActivePathRowsOnce(conversationId).map { it.id }.toSet()
+        }
+
+    suspend fun loadReasoningEntry(conversationId: String, messageId: String): Pair<String, Long>? =
+        withContext(Dispatchers.IO) {
+            reasoningStorage.loadConversation(conversationId)[messageId]
+        }
+
     suspend fun getAllMessages(conversationId: String): List<MessageEntity> =
         withContext(Dispatchers.IO) {
             cleanupUnreachableRows(conversationId)
@@ -100,7 +118,8 @@ class SessionRepository @Inject constructor(
         role: String,
         content: String,
         isHidden: Boolean = false,
-        messageId: String? = null
+        messageId: String? = null,
+        model: String? = null
     ): MessageEntity = withContext(Dispatchers.IO) {
         saveMessageInternal(
             conversationId = conversationId,
@@ -110,7 +129,28 @@ class SessionRepository @Inject constructor(
             parentOverride = null,
             useParentOverride = false,
             makeActive = true,
-            messageId = messageId
+            messageId = messageId,
+            model = model
+        )
+    }
+
+    suspend fun saveAssistantBranch(
+        conversationId: String,
+        parentId: String?,
+        content: String,
+        messageId: String? = null,
+        model: String? = null
+    ): MessageEntity = withContext(Dispatchers.IO) {
+        saveMessageInternal(
+            conversationId = conversationId,
+            role = "assistant",
+            content = content,
+            isHidden = false,
+            parentOverride = parentId,
+            useParentOverride = true,
+            makeActive = true,
+            messageId = messageId,
+            model = model
         )
     }
 
@@ -128,7 +168,8 @@ class SessionRepository @Inject constructor(
             isHidden = original.isHidden,
             parentOverride = original.parentId,
             useParentOverride = true,
-            makeActive = true
+            makeActive = true,
+            model = original.model
         )
     }
 
@@ -201,18 +242,67 @@ class SessionRepository @Inject constructor(
     suspend fun getWebSearchArtifacts(
         conversationId: String,
         messageIds: List<String>
+    ): Map<String, List<MessageArtifact>> =
+        getArtifactsByType(conversationId, messageIds, DeepSeekFormatImporter.ARTIFACT_WEB_SEARCH)
+
+    suspend fun getRagCitationArtifacts(
+        conversationId: String,
+        messageIds: List<String>
+    ): Map<String, List<MessageArtifact>> =
+        getArtifactsByType(conversationId, messageIds, KnowledgeRepository.ARTIFACT_RAG_CITATION)
+
+    suspend fun saveRagCitationArtifact(
+        conversationId: String,
+        messageId: String,
+        serializedJson: String,
+        title: String = "知识库引用来源"
+    ) = withContext(Dispatchers.IO) {
+        val stored = contentStore.storeText(
+            text = serializedJson,
+            kind = ContentStore.KIND_ATTACHMENT,
+            forceFile = false
+        )
+        val artifact = NodeArtifactEntity(
+            id = UUID.randomUUID().toString(),
+            conversationId = conversationId,
+            nodeId = messageId,
+            type = KnowledgeRepository.ARTIFACT_RAG_CITATION,
+            contentId = stored.entity.id,
+            title = title,
+            createdAt = System.currentTimeMillis()
+        )
+        try {
+            db.withTransaction {
+                messageDao.upsertContent(stored.entity)
+                messageDao.upsertArtifact(artifact)
+            }
+        } catch (e: Exception) {
+            contentStore.delete(stored.entity)
+            throw e
+        }
+    }
+
+    private suspend fun getArtifactsByType(
+        conversationId: String,
+        messageIds: List<String>,
+        type: String
     ): Map<String, List<MessageArtifact>> = withContext(Dispatchers.IO) {
         val ids = messageIds.distinct()
         if (ids.isEmpty()) return@withContext emptyMap()
-        messageDao.getArtifactsForNodes(conversationId, ids, DeepSeekFormatImporter.ARTIFACT_WEB_SEARCH)
+        messageDao.getArtifactsForNodes(conversationId, ids, type)
             .mapNotNull { row ->
                 val nodeId = row.nodeId ?: return@mapNotNull null
+                val content = if (row.storageType == ContentStore.STORAGE_FILE) {
+                    row.preview
+                } else {
+                    row.text ?: row.preview
+                }
                 MessageArtifact(
                     id = row.id,
                     messageId = nodeId,
                     type = row.type,
                     title = row.title,
-                    content = row.preview,
+                    content = content,
                     isPreview = row.storageType == ContentStore.STORAGE_FILE
                 )
             }
@@ -387,6 +477,70 @@ class SessionRepository @Inject constructor(
             deleteRows(conversationId, rows)
         }
 
+    suspend fun pruneBranch(conversationId: String, rootNodeId: String): Result<Int> =
+        withContext(Dispatchers.IO) {
+            val target = messageDao.getRowById(conversationId, rootNodeId)
+                ?: return@withContext Result.failure(IllegalArgumentException("找不到要修剪的节点"))
+            if (target.parentId == null) {
+                val roots = messageDao.getSiblingIdsAnyRole(conversationId, null)
+                if (roots.size <= 1) {
+                    return@withContext Result.failure(
+                        IllegalStateException("仅剩唯一主分支，无法修剪；如需删除整个会话请在侧边栏操作")
+                    )
+                }
+            }
+            val subtreeRows = messageDao.getSubtreeRows(conversationId, rootNodeId)
+            if (subtreeRows.isEmpty()) return@withContext Result.success(0)
+            val subtreeNodeIds = subtreeRows.map { it.id }
+            val subtreeIdSet = subtreeNodeIds.toSet()
+            val artifactContentIds = messageDao.getArtifactContentIdsForNodes(conversationId, subtreeNodeIds)
+            val candidateContentIds = (subtreeRows.map { it.contentId } + artifactContentIds).distinct()
+            val candidateContents = if (candidateContentIds.isEmpty()) {
+                emptyList()
+            } else {
+                messageDao.getContentsByIds(candidateContentIds)
+            }
+
+            val deletedContentIds = db.withTransaction {
+                messageDao.deleteArtifactsForNodes(conversationId, subtreeNodeIds)
+                messageDao.deleteNodes(conversationId, subtreeNodeIds)
+
+                val parentId = target.parentId
+                if (parentId != null) {
+                    val parentActiveChild = messageDao.getActiveChildId(conversationId, parentId)
+                    if (parentActiveChild == null || parentActiveChild in subtreeIdSet) {
+                        val fallbackChild = messageDao.getChildIds(conversationId, parentId).firstOrNull()
+                        messageDao.updateActiveChild(conversationId, parentId, fallbackChild)
+                    }
+                }
+
+                val unreferencedContentIds = if (candidateContentIds.isEmpty()) {
+                    emptyList()
+                } else {
+                    messageDao.getUnreferencedContentIds(candidateContentIds)
+                }
+                if (unreferencedContentIds.isNotEmpty()) {
+                    messageDao.deleteContents(unreferencedContentIds)
+                }
+                unreferencedContentIds
+            }
+
+            repairConversationPointers(conversationId)
+
+            val deletedContentIdSet = deletedContentIds.toSet()
+            contentStore.deleteRows(subtreeRows.filter { it.contentId in deletedContentIdSet })
+            candidateContents
+                .filter { it.id in deletedContentIdSet }
+                .forEach { contentStore.delete(it) }
+
+            val existingReasoning = reasoningStorage.loadConversation(conversationId)
+            if (existingReasoning.keys.any { it in subtreeIdSet }) {
+                val filteredReasoning = existingReasoning.filterKeys { it !in subtreeIdSet }
+                reasoningStorage.saveMap(conversationId, filteredReasoning)
+            }
+            Result.success(subtreeRows.size)
+        }
+
     suspend fun importConversation(
         conversation: ConversationEntity,
         messages: List<MessageEntity>,
@@ -557,7 +711,8 @@ class SessionRepository @Inject constructor(
         parentOverride: String?,
         useParentOverride: Boolean,
         makeActive: Boolean,
-        messageId: String? = null
+        messageId: String? = null,
+        model: String? = null
     ): MessageEntity {
         val conversation = conversationDao.getById(conversationId)
             ?: throw IllegalArgumentException("会话不存在")
@@ -578,7 +733,8 @@ class SessionRepository @Inject constructor(
             timestamp = now,
             isArchived = false,
             isHidden = isHidden,
-            branchIndex = branchIndex
+            branchIndex = branchIndex,
+            model = model
         )
         try {
             db.withTransaction {
@@ -1228,7 +1384,8 @@ class SessionRepository @Inject constructor(
             contentId = row.contentId,
             preview = row.preview,
             branchIndex = versionIndex,
-            storageType = row.storageType
+            storageType = row.storageType,
+            model = row.model
         )
     }
 
@@ -1246,6 +1403,7 @@ class SessionRepository @Inject constructor(
             isArchived = isArchived,
             isHidden = isHidden,
             branchIndex = branchIndex,
+            model = model,
             storageType = content.storageType,
             text = content.text,
             relativePath = content.relativePath,

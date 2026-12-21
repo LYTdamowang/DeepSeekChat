@@ -19,6 +19,19 @@ data class ParsedDocument(
     val notice: String? = null
 )
 
+data class DocumentSection(
+    val pageNumber: Int?,
+    val text: String
+)
+
+data class StructuredDocument(
+    val fileName: String,
+    val mimeType: String,
+    val isHeadingStructured: Boolean,
+    val sections: List<DocumentSection>,
+    val totalChars: Int
+)
+
 @Singleton
 class DocumentParser @Inject constructor() {
 
@@ -43,6 +56,35 @@ class DocumentParser @Inject constructor() {
                 content = buildAttachmentText(parsed.text, notice),
                 mimeType = mimeType,
                 notice = notice
+            )
+        } catch (error: OutOfMemoryError) {
+            throw IllegalStateException("文件过大，手机内存不足，请拆分文件后重试")
+        }
+    }
+
+    fun readForKnowledgeBase(context: Context, uri: Uri, mimeType: String): Result<StructuredDocument> = runCatching {
+        try {
+            val fileName = getFileName(context, uri) ?: "未知文件"
+            val fileSize = getFileSize(context, uri)
+            val lowerName = fileName.lowercase(Locale.ROOT)
+            val isHeadingStructured = lowerName.endsWith(".md") || isDocxFile(mimeType, lowerName)
+            val sections = when {
+                isPdfFile(mimeType, lowerName) -> readPdfPages(context, uri, fileSize)
+                isDocxFile(mimeType, lowerName) -> listOf(DocumentSection(null, readDocx(context, uri).text))
+                isXlsxFile(mimeType, lowerName) -> listOf(DocumentSection(null, readXlsx(context, uri).text))
+                else -> listOf(DocumentSection(null, readTextFile(context, uri).text))
+            }.filter { it.text.isNotBlank() }
+
+            val totalChars = sections.sumOf { it.text.length }
+            if (totalChars == 0) {
+                throw IllegalStateException("未读取到可用文本内容，请确认文件不是图片扫描件或加密文件")
+            }
+            StructuredDocument(
+                fileName = fileName,
+                mimeType = mimeType,
+                isHeadingStructured = isHeadingStructured,
+                sections = sections,
+                totalChars = totalChars
             )
         } catch (error: OutOfMemoryError) {
             throw IllegalStateException("文件过大，手机内存不足，请拆分文件后重试")
@@ -112,11 +154,29 @@ class DocumentParser @Inject constructor() {
     }
 
     private fun readPdf(context: Context, uri: Uri, fileSize: Long?): ParseResult {
+        val pages = readPdfPagesInternal(context, uri, fileSize)
+        val builder = StringBuilder()
+        var truncated = pages.truncated
+        for (section in pages.sections) {
+            if (appendLimited(builder, section.text + "\n")) {
+                truncated = true
+                break
+            }
+        }
+        return ParseResult(builder.toString(), truncated)
+    }
+
+    private fun readPdfPages(context: Context, uri: Uri, fileSize: Long?): List<DocumentSection> {
+        return readPdfPagesInternal(context, uri, fileSize).sections
+    }
+
+    private fun readPdfPagesInternal(context: Context, uri: Uri, fileSize: Long?): PdfPagesResult {
         if (fileSize != null && fileSize > PDF_SAFE_BYTES) {
             throw IllegalStateException("PDF 文件过大，为避免手机内存不足，请拆分文件后再导入")
         }
-        val builder = StringBuilder()
+        val sections = mutableListOf<DocumentSection>()
         var truncated = false
+        var totalChars = 0
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(context)
         readStream(context, uri).buffered().use { input ->
             val doc = com.tom_roush.pdfbox.pdmodel.PDDocument.load(input)
@@ -128,15 +188,22 @@ class DocumentParser @Inject constructor() {
                 for (page in 1..pagesToRead) {
                     stripper.startPage = page
                     stripper.endPage = page
-                    if (appendLimited(builder, stripper.getText(document) + "\n")) {
+                    val pageText = stripper.getText(document)
+                    if (totalChars + pageText.length > MAX_KB_DOC_CHARS) {
+                        val remaining = (MAX_KB_DOC_CHARS - totalChars).coerceAtLeast(0)
+                        if (remaining > 0) {
+                            sections.add(DocumentSection(page, pageText.take(remaining)))
+                        }
                         truncated = true
                         break
                     }
+                    sections.add(DocumentSection(page, pageText))
+                    totalChars += pageText.length
                 }
                 if (pageCount > pagesToRead) truncated = true
             }
         }
-        return ParseResult(builder.toString(), truncated)
+        return PdfPagesResult(sections, truncated)
     }
 
     private fun readDocx(context: Context, uri: Uri): ParseResult {
@@ -372,8 +439,14 @@ class DocumentParser @Inject constructor() {
         val truncated: Boolean
     )
 
+    private data class PdfPagesResult(
+        val sections: List<DocumentSection>,
+        val truncated: Boolean
+    )
+
     companion object {
         private const val MAX_ATTACHMENT_CHARS = 200_000
+        private const val MAX_KB_DOC_CHARS = 600_000
         private const val READ_BUFFER_CHARS = 8 * 1024
         private const val PDF_SAFE_BYTES = 40L * 1024L * 1024L
         private const val MAX_PDF_PAGES = 80

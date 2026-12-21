@@ -16,10 +16,13 @@ import androidx.compose.ui.Modifier
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deepseekchat.ui.chat.ChatScreen
+import com.deepseekchat.ui.knowledge.KnowledgeBaseScreen
+import com.deepseekchat.ui.memory.MemoryScreen
 import com.deepseekchat.ui.search.SearchScreen
 import com.deepseekchat.ui.settings.SettingsScreen
 import com.deepseekchat.ui.sidebar.SidebarDrawer
 import com.deepseekchat.ui.sidebar.SidebarViewModel
+import com.deepseekchat.ui.tree.ConversationTreeScreen
 
 private sealed class Screen {
     data class Chat(
@@ -27,8 +30,11 @@ private sealed class Screen {
         val targetMessageId: String? = null,
         val scrollRequestKey: Int = 0
     ) : Screen()
+    data class Tree(val conversationId: String) : Screen()
     object Search : Screen()
     object Settings : Screen()
+    object KnowledgeBases : Screen()
+    object Memories : Screen()
 }
 
 @Composable
@@ -94,7 +100,9 @@ fun AppNavigation() {
             currentScreen = Screen.Chat(id)
         },
         onSearch = { currentScreen = Screen.Search },
-        onSettings = { currentScreen = Screen.Settings }
+        onSettings = { currentScreen = Screen.Settings },
+        onKnowledgeBases = { currentScreen = Screen.KnowledgeBases },
+        onMemories = { currentScreen = Screen.Memories }
     ) { openDrawer ->
         when (val screen = currentScreen) {
             is Screen.Chat -> ChatScreen(
@@ -102,7 +110,22 @@ fun AppNavigation() {
                 targetMessageId = screen.targetMessageId,
                 scrollRequestKey = screen.scrollRequestKey,
                 onOpenSidebar = openDrawer,
-                onOpenSettings = { currentScreen = Screen.Settings }
+                onOpenSettings = { currentScreen = Screen.Settings },
+                onOpenTree = { currentScreen = Screen.Tree(screen.id) },
+                onOpenKnowledgeBases = { currentScreen = Screen.KnowledgeBases }
+            )
+            is Screen.Tree -> ConversationTreeScreen(
+                conversationId = screen.conversationId,
+                onBack = { currentScreen = Screen.Chat(screen.conversationId) },
+                onBranchActivated = { conversationId, messageId ->
+                    searchScrollRequestKey += 1
+                    activeConversationId = conversationId
+                    currentScreen = Screen.Chat(
+                        id = conversationId,
+                        targetMessageId = messageId,
+                        scrollRequestKey = searchScrollRequestKey
+                    )
+                }
             )
             is Screen.Search -> SearchScreen(
                 onBack = { currentScreen = Screen.Chat(activeConversationId) },
@@ -117,6 +140,12 @@ fun AppNavigation() {
                 }
             )
             is Screen.Settings -> SettingsScreen(
+                onBack = { currentScreen = Screen.Chat(activeConversationId) }
+            )
+            is Screen.KnowledgeBases -> KnowledgeBaseScreen(
+                onBack = { currentScreen = Screen.Chat(activeConversationId) }
+            )
+            is Screen.Memories -> MemoryScreen(
                 onBack = { currentScreen = Screen.Chat(activeConversationId) }
             )
         }

@@ -2,11 +2,18 @@ package com.deepseekchat
 
 import android.net.Uri
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.deepseekchat.data.local.AppDatabase
 import com.deepseekchat.data.local.entity.ConversationEntity
+import com.deepseekchat.data.local.entity.KbChunkEntity
+import com.deepseekchat.data.local.entity.KbDocumentEntity
+import com.deepseekchat.data.local.entity.KnowledgeBaseEntity
+import com.deepseekchat.data.local.entity.MemoryCardEntity
 import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.repository.SessionRepository
 import com.deepseekchat.util.ContentStore
@@ -14,6 +21,7 @@ import com.deepseekchat.util.DeepSeekFormatImporter
 import com.deepseekchat.util.ExportImportManager
 import com.deepseekchat.util.ReasoningStorage
 import com.deepseekchat.util.DocumentParser
+import com.deepseekchat.util.rag.ChineseTokenizer
 import com.deepseekchat.util.toReadableAiText
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -590,6 +598,181 @@ class PlanAutomationTest {
             assertEquals(2, db.messageDao().getAllRows(conversationId).size)
         } finally {
             db.close()
+        }
+    }
+
+    @Test
+    fun assistantBranchRegenerateAndPrunePreserveTreeIntegrity() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val repository = repository(db)
+            val conversation = repository.createConversationWithId(
+                id = "tree-ops-${UUID.randomUUID()}",
+                title = "tree ops test",
+                model = "deepseek-v4-flash"
+            )
+            createdReasoningConversations.add(conversation.id)
+
+            val u1 = repository.saveMessage(conversation.id, "user", "hello")
+            val a1 = repository.saveMessage(conversation.id, "assistant", "first reply")
+            val u2 = repository.saveMessage(conversation.id, "user", "follow up")
+            val a2 = repository.saveMessage(conversation.id, "assistant", "follow up reply")
+
+            val contextBeforeU1 = repository.getMessagesUpToNode(conversation.id, u1.id)
+            assertEquals(listOf(u1.id), contextBeforeU1.map { it.id })
+
+            val a1Alt = repository.saveAssistantBranch(conversation.id, u1.id, "regenerated reply")
+            val activeAfterRegen = repository.getActiveMessagesFull(conversation.id)
+            assertEquals(listOf(u1.id, a1Alt.id), activeAfterRegen.map { it.id })
+            assertEquals(1, activeAfterRegen.last().editCount)
+
+            val pruneActive = repository.pruneBranch(conversation.id, a1Alt.id)
+            assertTrue(pruneActive.isSuccess)
+            assertEquals(1, pruneActive.getOrThrow())
+
+            val fallbackActive = repository.getActiveMessagesFull(conversation.id)
+            assertEquals(listOf(u1.id, a1.id, u2.id, a2.id), fallbackActive.map { it.id })
+
+            val soleRootPrune = repository.pruneBranch(conversation.id, u1.id)
+            assertTrue(soleRootPrune.isFailure)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun migration1To2PreservesV1DataAndSupportsFts4AndMemory() = runBlocking {
+        val dbName = "migration-test-${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+
+        val v1Helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `conversations` (
+                                `id` TEXT NOT NULL, `title` TEXT NOT NULL, `model` TEXT NOT NULL,
+                                `type` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL,
+                                `pinned` INTEGER NOT NULL, `characterPrompt` TEXT, `characterProfileJson` TEXT,
+                                `summary` TEXT, `summaryStartIndex` INTEGER, `summaryEndIndex` INTEGER,
+                                `rootNodeId` TEXT, `activeLeafNodeId` TEXT, `summaryContentId` TEXT,
+                                `summaryPreview` TEXT, PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `message_contents` (
+                                `id` TEXT NOT NULL, `storageType` TEXT NOT NULL, `text` TEXT,
+                                `relativePath` TEXT, `preview` TEXT NOT NULL, `byteSize` INTEGER NOT NULL,
+                                `sha256` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `message_nodes` (
+                                `id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `parentId` TEXT,
+                                `activeChildId` TEXT, `role` TEXT NOT NULL, `contentId` TEXT NOT NULL,
+                                `preview` TEXT NOT NULL, `contentLength` INTEGER NOT NULL, `timestamp` INTEGER NOT NULL,
+                                `isArchived` INTEGER NOT NULL, `isHidden` INTEGER NOT NULL, `branchIndex` INTEGER NOT NULL,
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                                FOREIGN KEY(`contentId`) REFERENCES `message_contents`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_nodes_conversationId` ON `message_nodes` (`conversationId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_nodes_parentId` ON `message_nodes` (`parentId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_nodes_activeChildId` ON `message_nodes` (`activeChildId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_nodes_contentId` ON `message_nodes` (`contentId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_nodes_conversationId_parentId_role_branchIndex` ON `message_nodes` (`conversationId`, `parentId`, `role`, `branchIndex`)")
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `node_artifacts` (
+                                `id` TEXT NOT NULL, `conversationId` TEXT NOT NULL, `nodeId` TEXT,
+                                `type` TEXT NOT NULL, `contentId` TEXT, `title` TEXT, `createdAt` INTEGER NOT NULL,
+                                PRIMARY KEY(`id`),
+                                FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                                FOREIGN KEY(`contentId`) REFERENCES `message_contents`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_node_artifacts_conversationId` ON `node_artifacts` (`conversationId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_node_artifacts_nodeId` ON `node_artifacts` (`nodeId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_node_artifacts_contentId` ON `node_artifacts` (`contentId`)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_node_artifacts_type` ON `node_artifacts` (`type`)")
+
+                        db.execSQL(
+                            """
+                            INSERT INTO conversations (id, title, model, type, createdAt, updatedAt, pinned, rootNodeId, activeLeafNodeId)
+                            VALUES ('c1', 'legacy chat', 'deepseek-v4-flash', 'chat', 1, 2, 0, 'm1', 'm1')
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO message_contents (id, storageType, text, relativePath, preview, byteSize, sha256, createdAt)
+                            VALUES ('cnt1', 'inline', 'legacy user message', NULL, 'legacy user message', 19, 'abc', 1)
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO message_nodes (id, conversationId, parentId, activeChildId, role, contentId, preview, contentLength, timestamp, isArchived, isHidden, branchIndex)
+                            VALUES ('m1', 'c1', NULL, NULL, 'user', 'cnt1', 'legacy user message', 19, 1, 0, 0, 0)
+                            """.trimIndent()
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build()
+        )
+        v1Helper.writableDatabase.close()
+        v1Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = repository(migratedDb)
+            val legacyMessages = repo.getActiveMessagesFull("c1")
+            assertEquals(1, legacyMessages.size)
+            assertEquals("legacy user message", legacyMessages.first().content)
+            assertNull(legacyMessages.first().model)
+
+            val kb = KnowledgeBaseEntity("kb1", "技术资料", "", 1L, 1L)
+            val doc = KbDocumentEntity("d1", "kb1", "spec.md", "text/markdown", 1, 20, false, 1L)
+            val chunkText = "本地知识库支持中文分词检索和语义向量精排"
+            val chunk = KbChunkEntity(
+                rowid = 0,
+                kbId = "kb1",
+                docId = "d1",
+                chunkIndex = 0,
+                sourceName = "spec.md",
+                pageNumber = 1,
+                content = chunkText,
+                tokenizedText = ChineseTokenizer.tokenizeForIndex(chunkText),
+                embeddingBlob = null
+            )
+            migratedDb.knowledgeDao().upsertKnowledgeBase(kb)
+            migratedDb.knowledgeDao().upsertDocument(doc)
+            migratedDb.knowledgeDao().insertChunks(listOf(chunk))
+
+            val ftsQuery = ChineseTokenizer.buildFtsMatchQuery("中文分词检索")!!
+            val hits = migratedDb.knowledgeDao().searchChunksFts(listOf("kb1"), ftsQuery, 5)
+            assertEquals(1, hits.size)
+            assertEquals("spec.md", hits.first().sourceName)
+
+            val memory = MemoryCardEntity("mem1", "技术栈", "优先使用 Kotlin", true, null, 1L, 1L)
+            migratedDb.memoryDao().upsertMemory(memory)
+            assertEquals(1, migratedDb.memoryDao().getEnabledMemories().size)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
         }
     }
 
