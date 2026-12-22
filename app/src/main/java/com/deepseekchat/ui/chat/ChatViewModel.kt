@@ -2,12 +2,16 @@ package com.deepseekchat.ui.chat
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.deepseekchat.data.local.dao.KnowledgeBaseSummaryRow
 import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.remote.MessageDto
 import com.deepseekchat.data.remote.StreamEvent
 import com.deepseekchat.data.repository.AutoCompressStatus
 import com.deepseekchat.data.repository.ChatRepository
+import com.deepseekchat.data.repository.KnowledgeRepository
+import com.deepseekchat.data.repository.MemoryRepository
 import com.deepseekchat.data.repository.MessageArtifact
+import com.deepseekchat.data.repository.RagCitationItem
 import com.deepseekchat.data.repository.SessionRepository
 import com.deepseekchat.util.ContextCompressor
 import com.deepseekchat.util.ReasoningStorage
@@ -47,13 +51,25 @@ data class ChatState(
     val attachedContent: String? = null,
     val reasoningEffort: String = "off",
     val isContextLoading: Boolean = false,
-    val loadingContentIds: Set<String> = emptySet()
+    val loadingContentIds: Set<String> = emptySet(),
+    val regeneratingTargetId: String? = null,
+    val ragEnabled: Boolean = false,
+    val availableKnowledgeBases: List<KnowledgeBaseSummaryRow> = emptyList(),
+    val selectedKbIds: Set<String> = emptySet(),
+    val ragStatusText: String? = null,
+    val ragCitationsByMessage: Map<String, List<RagCitationItem>> = emptyMap(),
+    val expandedRagCitations: Set<String> = emptySet(),
+    val isCharacterConversation: Boolean = false,
+    val characterMemoryEnabled: Boolean = false,
+    val toastMessage: String? = null
 )
 
 @HiltViewModel
 class ChatViewModel @Inject constructor(
     private val chatRepository: ChatRepository,
     private val sessionRepository: SessionRepository,
+    private val knowledgeRepository: KnowledgeRepository,
+    private val memoryRepository: MemoryRepository,
     private val settingsManager: SettingsManager,
     private val tokenCounter: TokenCounter,
     private val contextCompressor: ContextCompressor,
@@ -61,7 +77,11 @@ class ChatViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(
-        ChatState(reasoningEffort = settingsManager.getReasoningEffort() ?: "off")
+        ChatState(
+            reasoningEffort = settingsManager.getReasoningEffort() ?: "off",
+            ragEnabled = settingsManager.isRagEnabled(),
+            selectedKbIds = settingsManager.getSelectedKbIds()
+        )
     )
     val state: StateFlow<ChatState> = _state.asStateFlow()
 
@@ -80,6 +100,25 @@ class ChatViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             sessionRepository.cleanupStorageGarbage()
+        }
+        viewModelScope.launch {
+            knowledgeRepository.observeKnowledgeBases().collect { kbs ->
+                val validIds = kbs.map { it.id }.toSet()
+                _state.update { current ->
+                    val cleanedSelected = current.selectedKbIds.filter { it in validIds }.toSet()
+                    if (cleanedSelected != current.selectedKbIds) {
+                        settingsManager.setSelectedKbIds(cleanedSelected)
+                    }
+                    current.copy(
+                        availableKnowledgeBases = kbs,
+                        selectedKbIds = if (cleanedSelected.isEmpty() && kbs.size == 1 && current.ragEnabled) {
+                            setOf(kbs.first().id).also { settingsManager.setSelectedKbIds(it) }
+                        } else {
+                            cleanedSelected
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -121,6 +160,14 @@ class ChatViewModel @Inject constructor(
                         model = settingsManager.getModel()
                     )
                 }
+                val conv = sessionRepository.getConversation(conversationId)
+                val isCharMode = conv?.type == "character" || !conv?.characterPrompt.isNullOrBlank()
+                _state.update {
+                    it.copy(
+                        isCharacterConversation = isCharMode,
+                        characterMemoryEnabled = settingsManager.isCharacterMemoryEnabled(conversationId)
+                    )
+                }
                 sessionRepository.cleanupConversationGarbage(conversationId)
                 if (!targetMessageId.isNullOrBlank()) {
                     val activated = sessionRepository.activatePathToMessage(conversationId, targetMessageId)
@@ -130,10 +177,17 @@ class ChatViewModel @Inject constructor(
                 }
                 sessionRepository.getMessagesLite(conversationId).collect { messages ->
                     attachPendingReasoning(conversationId, messages)
+                    val messageIds = messages.map { it.id }
                     val webSearchArtifacts = sessionRepository.getWebSearchArtifacts(
                         conversationId = conversationId,
-                        messageIds = messages.map { it.id }
+                        messageIds = messageIds
                     )
+                    val ragArtifacts = sessionRepository.getRagCitationArtifacts(
+                        conversationId = conversationId,
+                        messageIds = messageIds
+                    ).mapValues { (_, list) ->
+                        list.flatMap { artifact -> knowledgeRepository.parseCitations(artifact.content) }
+                    }
                     val currentState = _state.value
                     val completedStreamingId = currentState.streamingMessageId
                     val completedStreamingSaved = completedStreamingId != null &&
@@ -161,15 +215,18 @@ class ChatViewModel @Inject constructor(
                         val next = it.copy(
                             messages = messagesForDisplay,
                             webSearchArtifactsByMessage = webSearchArtifacts,
+                            ragCitationsByMessage = ragArtifacts,
                             maxTokens = settingsManager.getModelMaxTokens(),
                             isContextLoading = true
                         )
                         if (!next.isStreaming && completedStreamingSaved) {
+                            activeBranchParentId = null
                             next.copy(
                                 streamingMessageId = null,
                                 streamingStartedAt = 0L,
                                 streamingContent = "",
-                                streamingReasoning = ""
+                                streamingReasoning = "",
+                                regeneratingTargetId = null
                             )
                         } else {
                             next
@@ -256,12 +313,95 @@ class ChatViewModel @Inject constructor(
         sendMessageInternal(content)
     }
 
-    fun setAttachment(fileName: String, content: String) {
+    fun setAttachment(fileName: String, content: String, uri: android.net.Uri? = null, mimeType: String? = null) {
+        attachedFileUri = uri
+        attachedFileMime = mimeType
         _state.update { it.copy(attachedFileName = fileName, attachedContent = content) }
     }
 
     fun clearAttachment() {
+        attachedFileUri = null
+        attachedFileMime = null
         _state.update { it.copy(attachedFileName = null, attachedContent = null) }
+    }
+
+    private var attachedFileUri: android.net.Uri? = null
+    private var attachedFileMime: String? = null
+
+    fun hasAttachableUri(): Boolean = attachedFileUri != null
+
+    fun saveAttachedFileToKnowledgeBase(kbId: String) {
+        val uri = attachedFileUri ?: return
+        val mime = attachedFileMime ?: "text/plain"
+        viewModelScope.launch {
+            _state.update { it.copy(ragStatusText = "正在存入知识库...") }
+            knowledgeRepository.ingestDocument(kbId, uri, mime) { status ->
+                _state.update { it.copy(ragStatusText = status) }
+            }.onSuccess { outcome ->
+                val msg = outcome.warning ?: "已存入知识库「${outcome.document.fileName}」"
+                _state.update { it.copy(ragStatusText = null, toastMessage = msg) }
+            }.onFailure { err ->
+                _state.update { it.copy(ragStatusText = null, error = "存入知识库失败：${err.message}") }
+            }
+        }
+    }
+
+    fun toggleRagEnabled() {
+        val next = !_state.value.ragEnabled
+        settingsManager.setRagEnabled(next)
+        var selected = _state.value.selectedKbIds
+        if (next && selected.isEmpty() && _state.value.availableKnowledgeBases.isNotEmpty()) {
+            selected = setOf(_state.value.availableKnowledgeBases.first().id)
+            settingsManager.setSelectedKbIds(selected)
+        }
+        _state.update { it.copy(ragEnabled = next, selectedKbIds = selected) }
+    }
+
+    fun toggleKbSelection(kbId: String) {
+        val next = _state.value.selectedKbIds.toMutableSet()
+        if (!next.add(kbId)) next.remove(kbId)
+        settingsManager.setSelectedKbIds(next)
+        _state.update {
+            it.copy(
+                selectedKbIds = next,
+                ragEnabled = if (next.isNotEmpty()) true else it.ragEnabled
+            )
+        }
+        if (next.isNotEmpty()) settingsManager.setRagEnabled(true)
+    }
+
+    fun toggleRagCitationExpanded(messageId: String) {
+        _state.update {
+            val set = it.expandedRagCitations.toMutableSet()
+            if (set.contains(messageId)) set.remove(messageId) else set.add(messageId)
+            it.copy(expandedRagCitations = set)
+        }
+    }
+
+    fun toggleCharacterMemory() {
+        val cid = _state.value.conversationId ?: return
+        val next = !_state.value.characterMemoryEnabled
+        settingsManager.setCharacterMemoryEnabled(cid, next)
+        _state.update {
+            it.copy(
+                characterMemoryEnabled = next,
+                toastMessage = if (next) "本角色已开启全局长期记忆注入" else "本角色已恢复隔离全局长期记忆"
+            )
+        }
+    }
+
+    fun saveMessageToMemory(category: String, content: String) {
+        val cid = _state.value.conversationId
+        viewModelScope.launch {
+            val saved = memoryRepository.addOrUpdateMemory(category, content, sourceConversationId = cid)
+            _state.update {
+                it.copy(toastMessage = if (saved != null) "已加入长期记忆" else "内容为空，未保存")
+            }
+        }
+    }
+
+    fun clearToast() {
+        _state.update { it.copy(toastMessage = null) }
     }
 
     fun stopStreaming() {
@@ -272,23 +412,32 @@ class ChatViewModel @Inject constructor(
         val partial = _state.value.streamingContent
         val cid = _state.value.conversationId
         val assistantMessageId = _state.value.streamingMessageId ?: UUID.randomUUID().toString()
+        val useBranchParent = _state.value.regeneratingTargetId != null
+        val branchParentId = activeBranchParentId
         val willSaveStoppedMessage = partial.isNotBlank() || _state.value.streamingReasoning.isNotBlank()
         if (cid != null) {
             viewModelScope.launch {
-                if (partial.isNotBlank()) {
-                    sessionRepository.saveMessage(
-                        conversationId = cid,
-                        role = "assistant",
-                        content = "$partial\n\n[已停止]",
-                        messageId = assistantMessageId
-                    )
-                } else if (_state.value.streamingReasoning.isNotBlank()) {
-                    sessionRepository.saveMessage(
-                        conversationId = cid,
-                        role = "assistant",
-                        content = "[已停止]",
-                        messageId = assistantMessageId
-                    )
+                val stoppedContent = when {
+                    partial.isNotBlank() -> "$partial\n\n[已停止]"
+                    _state.value.streamingReasoning.isNotBlank() -> "[已停止]"
+                    else -> null
+                }
+                if (stoppedContent != null) {
+                    if (useBranchParent) {
+                        sessionRepository.saveAssistantBranch(
+                            conversationId = cid,
+                            parentId = branchParentId,
+                            content = stoppedContent,
+                            messageId = assistantMessageId
+                        )
+                    } else {
+                        sessionRepository.saveMessage(
+                            conversationId = cid,
+                            role = "assistant",
+                            content = stoppedContent,
+                            messageId = assistantMessageId
+                        )
+                    }
                 }
             }
         }
@@ -296,13 +445,15 @@ class ChatViewModel @Inject constructor(
             if (willSaveStoppedMessage) {
                 it.copy(isStreaming = false, isCompressing = false)
             } else {
+                activeBranchParentId = null
                 it.copy(
                     isStreaming = false,
                     streamingMessageId = null,
                     streamingStartedAt = 0L,
                     streamingContent = "",
                     streamingReasoning = "",
-                    isCompressing = false
+                    isCompressing = false,
+                    regeneratingTargetId = null
                 )
             }
         }
@@ -386,6 +537,26 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun regenerateAssistantMessage(messageId: String, modelOverride: String? = null) {
+        val conversationId = _state.value.conversationId ?: return
+        if (_state.value.isStreaming) return
+        if (settingsManager.getApiKey().isNullOrBlank()) {
+            _state.update { it.copy(error = "请先在设置中配置 API Key") }
+            return
+        }
+        val target = _state.value.messages.firstOrNull { it.id == messageId && it.role == "assistant" } ?: return
+        cancelStreamingState()
+        startStreamingRequest(
+            conversationId = conversationId,
+            skipUserSave = true,
+            content = "",
+            useBranchParent = true,
+            branchParentId = target.parentId,
+            regeneratingTargetId = target.id,
+            modelOverride = modelOverride
+        )
+    }
+
     fun compressManually(keepCount: Int, customMemory: String) {
         val conversationId = _state.value.conversationId ?: return
         compressionNoticeJob?.cancel()
@@ -429,10 +600,21 @@ class ChatViewModel @Inject constructor(
         startStreamingRequest(conversationId, skipUserSave = false, content = content)
     }
 
-    private fun startStreamingRequest(conversationId: String, skipUserSave: Boolean, content: String) {
+    private var activeBranchParentId: String? = null
+
+    private fun startStreamingRequest(
+        conversationId: String,
+        skipUserSave: Boolean,
+        content: String,
+        useBranchParent: Boolean = false,
+        branchParentId: String? = null,
+        regeneratingTargetId: String? = null,
+        modelOverride: String? = null
+    ) {
         val startTime = System.currentTimeMillis()
         val assistantMessageId = UUID.randomUUID().toString()
         streamingViewportFollowsLatest = true
+        activeBranchParentId = if (useBranchParent) branchParentId else null
         _state.update {
             it.copy(
                 isStreaming = true,
@@ -441,7 +623,8 @@ class ChatViewModel @Inject constructor(
                 streamingContent = "",
                 streamingReasoning = "",
                 thinkingDurationMs = 0,
-                error = null
+                error = null,
+                regeneratingTargetId = regeneratingTargetId
             )
         }
         timerJob = viewModelScope.launch {
@@ -463,21 +646,42 @@ class ChatViewModel @Inject constructor(
                 clearAttachment()
             }
             var keepStreamingPreviewUntilSaved = false
+            val useRag = _state.value.ragEnabled
+            val kbIds = _state.value.selectedKbIds.toList()
             try {
-                val result = if (skipUserSave) {
-                    chatRepository.resendAfterEdit(
+                val result = when {
+                    useBranchParent -> chatRepository.regenerateAssistantMessage(
+                        conversationId = conversationId,
+                        parentNodeId = branchParentId,
+                        assistantMessageId = assistantMessageId,
+                        modelOverride = modelOverride,
+                        ragEnabled = useRag,
+                        selectedKbIds = kbIds,
+                        onStreamEvent = { handleStreamEvent(it, startTime) },
+                        onAutoCompressStatus = { handleAutoCompressStatus(it) },
+                        onRagStatus = { status -> _state.update { it.copy(ragStatusText = status) } },
+                        onRagNotice = { msg -> _state.update { it.copy(toastMessage = msg) } }
+                    )
+                    skipUserSave -> chatRepository.resendAfterEdit(
                         conversationId = conversationId,
                         assistantMessageId = assistantMessageId,
+                        ragEnabled = useRag,
+                        selectedKbIds = kbIds,
                         onStreamEvent = { handleStreamEvent(it, startTime) },
-                        onAutoCompressStatus = { handleAutoCompressStatus(it) }
+                        onAutoCompressStatus = { handleAutoCompressStatus(it) },
+                        onRagStatus = { status -> _state.update { it.copy(ragStatusText = status) } },
+                        onRagNotice = { msg -> _state.update { it.copy(toastMessage = msg) } }
                     )
-                } else {
-                    chatRepository.sendMessage(
+                    else -> chatRepository.sendMessage(
                         conversationId = conversationId,
                         userMessage = content,
                         assistantMessageId = assistantMessageId,
+                        ragEnabled = useRag,
+                        selectedKbIds = kbIds,
                         onStreamEvent = { handleStreamEvent(it, startTime) },
-                        onAutoCompressStatus = { handleAutoCompressStatus(it) }
+                        onAutoCompressStatus = { handleAutoCompressStatus(it) },
+                        onRagStatus = { status -> _state.update { it.copy(ragStatusText = status) } },
+                        onRagNotice = { msg -> _state.update { it.copy(toastMessage = msg) } }
                     )
                 }
                 appendStreamingBuffers(reasoningBuffer, contentBuffer, force = true)
@@ -497,13 +701,16 @@ class ChatViewModel @Inject constructor(
                     if (keepStreamingPreviewUntilSaved && !savedMessageArrived) {
                         it.copy(isStreaming = false, isCompressing = false)
                     } else {
+                        activeBranchParentId = null
                         it.copy(
                             isStreaming = false,
                             streamingMessageId = null,
                             streamingStartedAt = 0L,
                             streamingContent = "",
                             streamingReasoning = "",
-                            isCompressing = false
+                            isCompressing = false,
+                            regeneratingTargetId = null,
+                            ragStatusText = null
                         )
                     }
                 }
@@ -597,13 +804,15 @@ class ChatViewModel @Inject constructor(
         streamingJob?.cancel()
         reasoningBuffer.clear()
         contentBuffer.clear()
+        activeBranchParentId = null
         _state.update {
             it.copy(
                 isStreaming = false,
                 streamingContent = "",
                 streamingReasoning = "",
                 thinkingDurationMs = 0,
-                isCompressing = false
+                isCompressing = false,
+                regeneratingTargetId = null
             )
         }
     }

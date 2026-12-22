@@ -29,8 +29,14 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import android.widget.Toast
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
@@ -38,6 +44,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,13 +86,16 @@ import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.ui.components.ChatInputBar
 import com.deepseekchat.ui.components.ImportedWebSearchSection
 import com.deepseekchat.ui.components.MessageBubble
+import com.deepseekchat.ui.components.RagCitationSection
 import com.deepseekchat.ui.components.ReasoningSection
 import com.deepseekchat.ui.components.StreamingCursor
 import com.deepseekchat.ui.components.ThinkingIndicator
 import com.deepseekchat.ui.components.TokenUsageBar
 import com.deepseekchat.ui.compress.CompressDialog
+import com.deepseekchat.ui.memory.MemoryEditDialog
 import com.deepseekchat.ui.settings.SettingsViewModel
 import com.deepseekchat.util.DocumentParser
+import com.deepseekchat.util.SettingsManager
 import com.deepseekchat.util.importedSearchResultsForDisplay
 import com.deepseekchat.util.splitImportedSearchResults
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +164,8 @@ fun ChatScreen(
     scrollRequestKey: Int = 0,
     onOpenSidebar: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenTree: () -> Unit = {},
+    onOpenKnowledgeBases: () -> Unit = {},
     viewModel: ChatViewModel = hiltViewModel()
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -218,11 +230,16 @@ fun ChatScreen(
     val showScrollButton by remember { derivedStateOf {
         !listState.isScrolledToBottom()
     } }
+    val baseMessages = remember(state.messages, state.regeneratingTargetId) {
+        val targetId = state.regeneratingTargetId
+        if (targetId == null) state.messages
+        else state.messages.takeWhile { it.id != targetId }
+    }
     val streamingId = state.streamingMessageId
     val streamingMessage = if (
         streamingId != null &&
         (state.streamingContent.isNotEmpty() || state.streamingReasoning.isNotEmpty()) &&
-        state.messages.none { it.id == streamingId }
+        baseMessages.none { it.id == streamingId }
     ) {
         MessageEntity(
             id = streamingId,
@@ -234,7 +251,7 @@ fun ChatScreen(
             editHistory = "",
             editCount = 0,
             isHidden = false,
-            parentId = state.messages.lastOrNull { !it.isHidden }?.id,
+            parentId = baseMessages.lastOrNull { !it.isHidden }?.id,
             contentId = "",
             preview = state.streamingContent,
             branchIndex = 0,
@@ -244,13 +261,17 @@ fun ChatScreen(
         null
     }
     val displayMessages = if (streamingMessage != null) {
-        state.messages + streamingMessage
+        baseMessages + streamingMessage
     } else {
-        state.messages
+        baseMessages
     }
     val persistedMessageIds = remember(state.messages) { state.messages.map { it.id }.toSet() }
     val latestDisplayMessages by rememberUpdatedState(displayMessages)
     var editingMessage by remember { mutableStateOf<Pair<com.deepseekchat.data.local.entity.MessageEntity, String>?>(null) }
+    var modelRegenerateTarget by remember { mutableStateOf<MessageEntity?>(null) }
+    var memoryDialogInitialText by remember { mutableStateOf<String?>(null) }
+    var showKbPickerDialog by remember { mutableStateOf(false) }
+    var showSaveAttachToKbDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
@@ -274,7 +295,7 @@ fun ChatScreen(
                     parser.readText(context, uri, mimeType)
                 }
                     .onSuccess { doc ->
-                        viewModel.setAttachment(doc.fileName, doc.content)
+                        viewModel.setAttachment(doc.fileName, doc.content, uri, mimeType)
                         doc.notice?.let { viewModel.setError(it) }
                     }
                     .onFailure { e ->
@@ -286,6 +307,12 @@ fun ChatScreen(
 
     LaunchedEffect(conversationId, targetMessageId, scrollRequestKey) {
         viewModel.loadConversation(conversationId, targetMessageId)
+    }
+
+    LaunchedEffect(state.toastMessage) {
+        val msg = state.toastMessage ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        viewModel.clearToast()
     }
 
     LaunchedEffect(state.error, targetMessageId, scrollRequestKey) {
@@ -553,6 +580,181 @@ fun ChatScreen(
 
     val settingsState = hiltViewModel<SettingsViewModel>().state.collectAsStateWithLifecycle()
 
+    if (modelRegenerateTarget != null) {
+        val target = modelRegenerateTarget!!
+        val modelOptions = listOf(
+            SettingsManager.MODEL_FLASH to "V4.1 Flash (快速)",
+            SettingsManager.MODEL_PRO to "V4 Pro (增强)"
+        )
+        AlertDialog(
+            onDismissRequest = { modelRegenerateTarget = null },
+            title = { Text("选择模型重答") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "将为该问题生成一个新分支回复，原回复保留可随时切换。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    modelOptions.forEach { (modelId, label) ->
+                        val isCurrent = settingsState.value.selectedModel == modelId
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    modelRegenerateTarget = null
+                                    enterFollowBottom()
+                                    viewModel.regenerateAssistantMessage(target.id, modelOverride = modelId)
+                                },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                if (isCurrent) {
+                                    Text(
+                                        "当前",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { modelRegenerateTarget = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (memoryDialogInitialText != null) {
+        MemoryEditDialog(
+            title = "加入跨会话长期记忆",
+            initialCategory = "偏好",
+            initialContent = memoryDialogInitialText!!,
+            onDismiss = { memoryDialogInitialText = null },
+            onConfirm = { category, text ->
+                viewModel.saveMessageToMemory(category, text)
+                memoryDialogInitialText = null
+            }
+        )
+    }
+
+    if (showKbPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showKbPickerDialog = false },
+            title = { Text("选择检索的知识库") },
+            text = {
+                if (state.availableKnowledgeBases.isEmpty()) {
+                    Text(
+                        "你还没有创建专题知识库。前往「知识库」创建并上传文档后，即可在对话中自动检索引用。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        state.availableKnowledgeBases.forEach { kb ->
+                            val checked = kb.id in state.selectedKbIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.toggleKbSelection(kb.id) }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { viewModel.toggleKbSelection(kb.id) }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(kb.name, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "${kb.documentCount} 篇文档 · ${kb.chunkCount} 块",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showKbPickerDialog = false }) { Text("完成") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showKbPickerDialog = false
+                    onOpenKnowledgeBases()
+                }) { Text("管理知识库") }
+            }
+        )
+    }
+
+    if (showSaveAttachToKbDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveAttachToKbDialog = false },
+            title = { Text("存入哪个专题知识库？") },
+            text = {
+                if (state.availableKnowledgeBases.isEmpty()) {
+                    Text("当前还没有知识库，请先前往知识库管理新建一个专题库。")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        state.availableKnowledgeBases.forEach { kb ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        showSaveAttachToKbDialog = false
+                                        viewModel.saveAttachedFileToKnowledgeBase(kb.id)
+                                    },
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(kb.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    Text(
+                                        "${kb.documentCount} 篇",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                if (state.availableKnowledgeBases.isEmpty()) {
+                    TextButton(onClick = {
+                        showSaveAttachToKbDialog = false
+                        onOpenKnowledgeBases()
+                    }) { Text("去新建") }
+                }
+                TextButton(onClick = { showSaveAttachToKbDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -560,7 +762,7 @@ fun ChatScreen(
                     Column {
                         Text("Chat", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "${settingsState.value.selectedModel}  |  推理: ${state.reasoningEffort}",
+                            "${SettingsManager.modelDisplayName(settingsState.value.selectedModel)}  |  推理: ${state.reasoningEffort}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -572,6 +774,19 @@ fun ChatScreen(
                     }
                 },
                 actions = {
+                    if (state.isCharacterConversation) {
+                        IconButton(onClick = { viewModel.toggleCharacterMemory() }) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = if (state.characterMemoryEnabled) "角色长期记忆：已开启" else "角色长期记忆：已隔离",
+                                tint = if (state.characterMemoryEnabled) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onOpenTree) {
+                        Icon(Icons.Default.AccountTree, contentDescription = "对话树图谱")
+                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Default.Settings, contentDescription = "设置")
                     }
@@ -676,11 +891,19 @@ fun ChatScreen(
 
                     val editHistory = ChatViewModel.parseEditHistory(message.editHistory)
                     val verIdx = message.branchIndex
+                    val canRegenerateAi = message.role == "assistant" &&
+                        !message.isArchived &&
+                        !state.isStreaming &&
+                        !isStreamingMessage &&
+                        !message.content.trimStart().let {
+                            it.startsWith("对话摘要：") || it.startsWith("对话摘要:")
+                        }
                     MessageBubble(
                         role = message.role,
                         content = displayContent,
                         isStreaming = isStreamingMessage,
                         timestamp = message.timestamp,
+                        model = message.model,
                         editHistory = editHistory,
                         editCount = message.editCount,
                         versionIndex = verIdx,
@@ -696,10 +919,33 @@ fun ChatScreen(
                         onEditRequest = if (message.role == "user" && !message.isArchived) {{
                             editingMessage = Pair(message, message.content)
                         }} else null,
+                        onRegenerate = if (canRegenerateAi) {{
+                            enterFollowBottom()
+                            viewModel.regenerateAssistantMessage(message.id)
+                        }} else null,
+                        onRegenerateWithModel = if (canRegenerateAi) {{
+                            modelRegenerateTarget = message
+                        }} else null,
+                        onOpenTree = onOpenTree,
+                        onSaveToMemory = if (!message.isArchived && !isStreamingMessage && displayContent.isNotBlank()) {{
+                            memoryDialogInitialText = displayContent.take(200)
+                        }} else null,
                         modifier = Modifier
                             .padding(vertical = 6.dp)
                             .then(if (message.isArchived) Modifier.alpha(0.45f) else Modifier)
                     )
+                    val ragCitations = if (message.role == "assistant") {
+                        state.ragCitationsByMessage[message.id].orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    if (ragCitations.isNotEmpty()) {
+                        RagCitationSection(
+                            citations = ragCitations,
+                            isExpanded = state.expandedRagCitations.contains(message.id),
+                            onToggle = { viewModel.toggleRagCitationExpanded(message.id) }
+                        )
+                    }
                     if (message.role == "assistant" && webSearchText != null) {
                         ImportedWebSearchSection(
                             searchText = webSearchText,
@@ -749,10 +995,20 @@ fun ChatScreen(
                 }
             }
 
-            // Reasoning effort buttons
+            if (!state.ragStatusText.isNullOrBlank()) {
+                Text(
+                    text = state.ragStatusText!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                )
+            }
+
+            // Reasoning effort & Knowledge Base pills
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(start = 12.dp, end = 12.dp, top = 4.dp),
                 horizontalArrangement = Arrangement.Start
             ) {
@@ -764,7 +1020,7 @@ fun ChatScreen(
                     val selected = state.reasoningEffort == key
                     Surface(
                         onClick = { viewModel.setReasoningEffort(if (selected) "off" else key) },
-                        modifier = Modifier.padding(end = 8.dp).width(110.dp),
+                        modifier = Modifier.padding(end = 8.dp),
                         shape = RoundedCornerShape(20.dp),
                         color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
@@ -802,6 +1058,56 @@ fun ChatScreen(
                         }
                     }
                 }
+
+                // Knowledge Base RAG pill + quick picker
+                val ragActive = state.ragEnabled && state.selectedKbIds.isNotEmpty()
+                Surface(
+                    onClick = {
+                        if (state.availableKnowledgeBases.isEmpty()) {
+                            showKbPickerDialog = true
+                        } else {
+                            viewModel.toggleRagEnabled()
+                        }
+                    },
+                    modifier = Modifier.padding(end = 6.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = if (ragActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    border = if (ragActive)
+                        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    else
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.MenuBook,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (ragActive) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        val kbLabel = if (ragActive) "知识库(${state.selectedKbIds.size})" else "知识库"
+                        Text(
+                            kbLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (ragActive) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "选择知识库",
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { showKbPickerDialog = true },
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
 
             // Input bar
@@ -824,6 +1130,9 @@ fun ChatScreen(
                 enabled = state.conversationId != null,
                 attachedFileName = state.attachedFileName,
                 onRemoveAttachment = { viewModel.clearAttachment() },
+                onSaveAttachmentToKb = if (viewModel.hasAttachableUri()) {
+                    { showSaveAttachToKbDialog = true }
+                } else null,
                 onTap = {
                     enterFollowBottom()
                     composeScope.launch {

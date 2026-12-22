@@ -11,7 +11,11 @@ import com.deepseekchat.util.ContextCompressor
 import com.deepseekchat.util.SettingsManager
 import com.deepseekchat.util.TokenCounter
 import com.deepseekchat.util.withoutImportedSearchResults
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -26,10 +30,14 @@ enum class AutoCompressStatus {
 class ChatRepository @Inject constructor(
     private val api: DeepSeekApi,
     private val sessionRepository: SessionRepository,
+    private val knowledgeRepository: KnowledgeRepository,
+    private val memoryRepository: MemoryRepository,
     private val settingsManager: SettingsManager,
     private val tokenCounter: TokenCounter,
     private val contextCompressor: ContextCompressor
 ) {
+    private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     @Volatile
     private var userCancelled = false
 
@@ -42,8 +50,12 @@ class ChatRepository @Inject constructor(
         conversationId: String,
         userMessage: String,
         assistantMessageId: String? = null,
+        ragEnabled: Boolean = false,
+        selectedKbIds: List<String> = emptyList(),
         onStreamEvent: suspend (StreamEvent) -> Unit,
-        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit = {}
+        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit = {},
+        onRagStatus: suspend (String?) -> Unit = {},
+        onRagNotice: suspend (String) -> Unit = {}
     ): Result<String> {
         return sendInternal(
             conversationId = conversationId,
@@ -51,15 +63,23 @@ class ChatRepository @Inject constructor(
             assistantMessageId = assistantMessageId,
             onStreamEvent = onStreamEvent,
             skipSaveUser = false,
-            onAutoCompressStatus = onAutoCompressStatus
+            onAutoCompressStatus = onAutoCompressStatus,
+            ragEnabled = ragEnabled,
+            selectedKbIds = selectedKbIds,
+            onRagStatus = onRagStatus,
+            onRagNotice = onRagNotice
         )
     }
 
     suspend fun resendAfterEdit(
         conversationId: String,
         assistantMessageId: String? = null,
+        ragEnabled: Boolean = false,
+        selectedKbIds: List<String> = emptyList(),
         onStreamEvent: suspend (StreamEvent) -> Unit,
-        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit = {}
+        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit = {},
+        onRagStatus: suspend (String?) -> Unit = {},
+        onRagNotice: suspend (String) -> Unit = {}
     ): Result<String> {
         return sendInternal(
             conversationId = conversationId,
@@ -67,7 +87,40 @@ class ChatRepository @Inject constructor(
             assistantMessageId = assistantMessageId,
             onStreamEvent = onStreamEvent,
             skipSaveUser = true,
-            onAutoCompressStatus = onAutoCompressStatus
+            onAutoCompressStatus = onAutoCompressStatus,
+            ragEnabled = ragEnabled,
+            selectedKbIds = selectedKbIds,
+            onRagStatus = onRagStatus,
+            onRagNotice = onRagNotice
+        )
+    }
+
+    suspend fun regenerateAssistantMessage(
+        conversationId: String,
+        parentNodeId: String?,
+        assistantMessageId: String? = null,
+        modelOverride: String? = null,
+        ragEnabled: Boolean = false,
+        selectedKbIds: List<String> = emptyList(),
+        onStreamEvent: suspend (StreamEvent) -> Unit,
+        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit = {},
+        onRagStatus: suspend (String?) -> Unit = {},
+        onRagNotice: suspend (String) -> Unit = {}
+    ): Result<String> {
+        return sendInternal(
+            conversationId = conversationId,
+            userMessage = "",
+            assistantMessageId = assistantMessageId,
+            onStreamEvent = onStreamEvent,
+            skipSaveUser = true,
+            onAutoCompressStatus = onAutoCompressStatus,
+            useBranchParent = true,
+            branchParentId = parentNodeId,
+            modelOverride = modelOverride,
+            ragEnabled = ragEnabled,
+            selectedKbIds = selectedKbIds,
+            onRagStatus = onRagStatus,
+            onRagNotice = onRagNotice
         )
     }
 
@@ -77,7 +130,14 @@ class ChatRepository @Inject constructor(
         assistantMessageId: String?,
         onStreamEvent: suspend (StreamEvent) -> Unit,
         skipSaveUser: Boolean,
-        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit
+        onAutoCompressStatus: suspend (AutoCompressStatus) -> Unit,
+        useBranchParent: Boolean = false,
+        branchParentId: String? = null,
+        modelOverride: String? = null,
+        ragEnabled: Boolean = false,
+        selectedKbIds: List<String> = emptyList(),
+        onRagStatus: suspend (String?) -> Unit = {},
+        onRagNotice: suspend (String) -> Unit = {}
     ): Result<String> {
         val contentBuilder = StringBuilder()
         return try {
@@ -90,13 +150,21 @@ class ChatRepository @Inject constructor(
                 IllegalStateException("请先在设置中配置 API Key")
             )
             val conversation = sessionRepository.getConversation(conversationId)
-            val systemPrompt = buildSystemPrompt(conversation)
-            val maxTokens = settingsManager.getModelMaxTokens()
+            val effectiveModel = SettingsManager.normalizeModelId(
+                modelOverride?.takeIf { it.isNotBlank() } ?: settingsManager.getModel()
+            )
+            val systemPrompt = buildSystemPrompt(conversation, effectiveModel, conversationId)
+            val maxTokens = settingsManager.getModelMaxTokens(effectiveModel)
 
-            var activeMessages = sessionRepository.getActiveMessagesFull(conversationId)
+            var activeMessages = if (useBranchParent) {
+                if (branchParentId == null) emptyList()
+                else sessionRepository.getMessagesUpToNode(conversationId, branchParentId)
+            } else {
+                sessionRepository.getActiveMessagesFull(conversationId)
+            }
             var messages = buildRequestMessages(systemPrompt, activeMessages)
             val tokenCount = tokenCounter.countMessages(messages)
-            if (settingsManager.isAutoCompressEnabled() && tokenCount > (maxTokens * 0.90f).toInt()) {
+            if (!useBranchParent && settingsManager.isAutoCompressEnabled() && tokenCount > (maxTokens * 0.90f).toInt()) {
                 onAutoCompressStatus(AutoCompressStatus.Started)
                 val compressedMessages = contextCompressor.compressToFitOrNull(
                     conversationId = conversationId,
@@ -116,6 +184,33 @@ class ChatRepository @Inject constructor(
                 }
                 onAutoCompressStatus(AutoCompressStatus.Succeeded)
             }
+
+            var ragHits: List<RagCitationItem> = emptyList()
+            if (ragEnabled && selectedKbIds.isNotEmpty()) {
+                val rawQuestion = if (!skipSaveUser && userMessage.isNotBlank()) {
+                    userMessage
+                } else {
+                    activeMessages.lastOrNull { it.role == "user" && !it.isHidden }?.content.orEmpty()
+                }
+                if (rawQuestion.isNotBlank()) {
+                    onRagStatus("正在检索个人知识库...")
+                    val historyBeforeQuestion = activeMessages.dropLast(1)
+                    val searchQuery = knowledgeRepository.rewriteQueryIfNeeded(
+                        apiKey = apiKey,
+                        userQuestion = rawQuestion,
+                        recentMessages = historyBeforeQuestion
+                    )
+                    val ragOutcome = knowledgeRepository.search(searchQuery, selectedKbIds)
+                    ragHits = ragOutcome.hits
+                    if (ragHits.isNotEmpty()) {
+                        val ragPrompt = knowledgeRepository.formatPromptContext(ragHits)
+                        messages = injectRagContextIntoMessages(messages, ragPrompt)
+                    }
+                    onRagStatus(null)
+                    ragOutcome.notice?.let { onRagNotice(it) }
+                }
+            }
+
             if (tokenCounter.countMessages(messages) > maxTokens) {
                 return Result.failure(Exception("上下文太长，请手动压缩后再发送"))
             }
@@ -123,7 +218,7 @@ class ChatRepository @Inject constructor(
             val effort = settingsManager.getReasoningEffort()
             val reasoningEnabled = effort != null && effort != "off"
             val request = ChatRequest(
-                model = settingsManager.getModel(),
+                model = effectiveModel,
                 messages = messages,
                 stream = true,
                 thinking = if (reasoningEnabled) ThinkingConfig("enabled") else ThinkingConfig("disabled"),
@@ -140,12 +235,32 @@ class ChatRepository @Inject constructor(
             val text = contentBuilder.toString()
             if (text.isEmpty()) return Result.failure(Exception("API 返回了空响应"))
 
-            sessionRepository.saveMessage(
-                conversationId = conversationId,
-                role = "assistant",
-                content = text,
-                messageId = assistantMessageId
-            )
+            val savedMessage = if (useBranchParent) {
+                sessionRepository.saveAssistantBranch(
+                    conversationId = conversationId,
+                    parentId = branchParentId,
+                    content = text,
+                    messageId = assistantMessageId,
+                    model = effectiveModel
+                )
+            } else {
+                sessionRepository.saveMessage(
+                    conversationId = conversationId,
+                    role = "assistant",
+                    content = text,
+                    messageId = assistantMessageId,
+                    model = effectiveModel
+                )
+            }
+            if (ragHits.isNotEmpty()) {
+                runCatching {
+                    sessionRepository.saveRagCitationArtifact(
+                        conversationId = conversationId,
+                        messageId = savedMessage.id,
+                        serializedJson = knowledgeRepository.serializeCitations(ragHits)
+                    )
+                }
+            }
             if (!skipSaveUser && conversation?.characterPrompt == null) {
                 val messageCount = sessionRepository.getActiveMessageCount(conversationId)
                 if (messageCount <= 2) {
@@ -155,9 +270,21 @@ class ChatRepository @Inject constructor(
                     )
                 }
             }
+            if (!skipSaveUser && userMessage.isNotBlank()) {
+                val isCharMode = conversation?.type == "character" || !conversation?.characterPrompt.isNullOrBlank()
+                backgroundScope.launch {
+                    memoryRepository.extractMemoryFromTurnIfNeeded(
+                        conversationId = conversationId,
+                        isCharacterConversation = isCharMode,
+                        userMessage = userMessage,
+                        assistantMessage = text
+                    )
+                }
+            }
 
             Result.success(text)
         } catch (e: Exception) {
+            onRagStatus(null)
             if (e is kotlinx.coroutines.CancellationException) throw e
             if (e is IOException) {
                 if (userCancelled) return Result.success(contentBuilder.toString())
@@ -167,16 +294,41 @@ class ChatRepository @Inject constructor(
         }
     }
 
-    private suspend fun buildSystemPrompt(conversation: ConversationEntity?): String {
-        val model = settingsManager.getModel()
+    private suspend fun buildSystemPrompt(
+        conversation: ConversationEntity?,
+        model: String,
+        conversationId: String
+    ): String {
         val effort = settingsManager.getReasoningEffort() ?: "off"
-        return if (!conversation?.characterPrompt.isNullOrBlank()) {
+        val isCharacter = conversation?.type == "character" || !conversation?.characterPrompt.isNullOrBlank()
+        val basePrompt = if (!conversation?.characterPrompt.isNullOrBlank()) {
             conversation!!.characterPrompt!!
         } else {
             val today = java.text.SimpleDateFormat("yyyy-MM-dd EEEE", java.util.Locale.getDefault())
                 .format(java.util.Date())
             "You are $model running on DeepSeek API. Today is $today. " +
                 "Reasoning mode: $effort. Answer concisely and accurately."
+        }
+        val memoryBlock = memoryRepository.getPromptMemoryBlock(
+            isCharacterConversation = isCharacter,
+            conversationId = conversationId
+        )
+        return if (memoryBlock.isNullOrBlank()) basePrompt else "$basePrompt\n\n$memoryBlock"
+    }
+
+    private fun injectRagContextIntoMessages(
+        messages: List<MessageDto>,
+        ragPrompt: String
+    ): List<MessageDto> {
+        if (ragPrompt.isBlank()) return messages
+        val lastUserIndex = messages.indexOfLast { it.role == "user" }
+        if (lastUserIndex < 0) return messages + MessageDto("system", ragPrompt)
+        return messages.mapIndexed { index, dto ->
+            if (index == lastUserIndex) {
+                dto.copy(content = "$ragPrompt\n\n【用户问题】\n${dto.content}")
+            } else {
+                dto
+            }
         }
     }
 

@@ -41,5 +41,6 @@ data class MessageNodeEntity(
     val timestamp: Long,
     val isArchived: Boolean = false,
     val isHidden: Boolean = false,
-    val branchIndex: Int = 0
+    val branchIndex: Int = 0,
+    val model: String? = null
 )

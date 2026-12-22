@@ -16,9 +16,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -40,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.deepseekchat.util.SettingsManager
 import com.deepseekchat.util.normalizeForDisplay
 import com.deepseekchat.util.toReadableAiText
 import java.text.SimpleDateFormat
@@ -52,6 +57,7 @@ fun MessageBubble(
     content: String,
     isStreaming: Boolean = false,
     timestamp: Long = 0L,
+    model: String? = null,
     editHistory: List<com.deepseekchat.ui.chat.ChatViewModel.EditEntry> = emptyList(),
     editCount: Int = 0,
     versionIndex: Int = 0,
@@ -59,6 +65,10 @@ fun MessageBubble(
     onNextVersion: (() -> Unit)? = null,
     onCopyFull: (() -> Unit)? = null,
     onEditRequest: (() -> Unit)? = null,
+    onRegenerate: (() -> Unit)? = null,
+    onRegenerateWithModel: (() -> Unit)? = null,
+    onOpenTree: (() -> Unit)? = null,
+    onSaveToMemory: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isUser = role == "user"
@@ -206,10 +216,22 @@ fun MessageBubble(
                                 onClick = { expanded = false; onEditRequest() }
                             )
                         }
+                        if (onSaveToMemory != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Filled.BookmarkAdd, null, Modifier.size(16.dp))
+                                        Text(" 加入长期记忆", modifier = Modifier.padding(start = 8.dp))
+                                    }
+                                },
+                                onClick = { expanded = false; onSaveToMemory() }
+                            )
+                        }
                     }
                 }
             } else {
-                if (onCopyFull != null || timestamp > 0 || editCount > 0) {
+                if (onCopyFull != null || onRegenerate != null || timestamp > 0 || editCount > 0) {
+                    var aiMenuExpanded by remember { mutableStateOf(false) }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(top = 2.dp)
@@ -240,9 +262,81 @@ fun MessageBubble(
                                     modifier = Modifier.size(15.dp))
                             }
                         }
-                        if (timestamp > 0) {
+                        if (onRegenerate != null) {
+                            IconButton(onClick = onRegenerate, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "重新生成",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        if (onRegenerateWithModel != null || onSaveToMemory != null || (editCount > 0 && onOpenTree != null)) {
+                            Box {
+                                IconButton(
+                                    onClick = { aiMenuExpanded = true },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Filled.MoreVert, contentDescription = "更多分支操作",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                        modifier = Modifier.size(15.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = aiMenuExpanded,
+                                    onDismissRequest = { aiMenuExpanded = false }
+                                ) {
+                                    if (onRegenerate != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.Filled.Refresh, null, Modifier.size(16.dp))
+                                                    Text(" 重新生成", modifier = Modifier.padding(start = 8.dp))
+                                                }
+                                            },
+                                            onClick = { aiMenuExpanded = false; onRegenerate() }
+                                        )
+                                    }
+                                    if (onRegenerateWithModel != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.Filled.Tune, null, Modifier.size(16.dp))
+                                                    Text(" 换模型重答", modifier = Modifier.padding(start = 8.dp))
+                                                }
+                                            },
+                                            onClick = { aiMenuExpanded = false; onRegenerateWithModel() }
+                                        )
+                                    }
+                                    if (onSaveToMemory != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.Filled.BookmarkAdd, null, Modifier.size(16.dp))
+                                                    Text(" 加入长期记忆", modifier = Modifier.padding(start = 8.dp))
+                                                }
+                                            },
+                                            onClick = { aiMenuExpanded = false; onSaveToMemory() }
+                                        )
+                                    }
+                                    if (editCount > 0 && onOpenTree != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.AutoMirrored.Filled.CompareArrows, null, Modifier.size(16.dp))
+                                                    Text(" 查看分支图谱", modifier = Modifier.padding(start = 8.dp))
+                                                }
+                                            },
+                                            onClick = { aiMenuExpanded = false; onOpenTree() }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (timestamp > 0 || !model.isNullOrBlank()) {
+                            val metaText = buildList {
+                                if (!model.isNullOrBlank()) add(SettingsManager.modelDisplayName(model))
+                                if (timestamp > 0) add(formatTimestamp(timestamp))
+                            }.joinToString(" · ")
                             Text(
-                                text = formatTimestamp(timestamp),
+                                text = metaText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                             )

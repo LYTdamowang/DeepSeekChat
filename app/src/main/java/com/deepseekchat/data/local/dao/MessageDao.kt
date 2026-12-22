@@ -22,6 +22,7 @@ data class MessageNodeRow(
     val isArchived: Boolean,
     val isHidden: Boolean,
     val branchIndex: Int,
+    val model: String? = null,
     val storageType: String,
     val text: String?,
     val relativePath: String?,
@@ -52,21 +53,21 @@ interface MessageDao {
         """
         WITH RECURSIVE path(
             id, conversationId, parentId, activeChildId, role, contentId, preview,
-            contentLength, timestamp, isArchived, isHidden, branchIndex, depth
+            contentLength, timestamp, isArchived, isHidden, branchIndex, model, depth
         ) AS (
             SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role, n.contentId, n.preview,
-                   n.contentLength, n.timestamp, n.isArchived, n.isHidden, n.branchIndex, 0
+                   n.contentLength, n.timestamp, n.isArchived, n.isHidden, n.branchIndex, n.model, 0
             FROM message_nodes n
             WHERE n.id = (SELECT activeLeafNodeId FROM conversations WHERE id = :conversationId)
             UNION ALL
             SELECT p.id, p.conversationId, p.parentId, p.activeChildId, p.role, p.contentId, p.preview,
-                   p.contentLength, p.timestamp, p.isArchived, p.isHidden, p.branchIndex, path.depth + 1
+                   p.contentLength, p.timestamp, p.isArchived, p.isHidden, p.branchIndex, p.model, path.depth + 1
             FROM message_nodes p
             JOIN path ON path.parentId = p.id AND path.conversationId = p.conversationId
         )
         SELECT path.id, path.conversationId, path.parentId, path.activeChildId, path.role,
                path.contentId, path.preview, path.contentLength, path.timestamp,
-               path.isArchived, path.isHidden, path.branchIndex,
+               path.isArchived, path.isHidden, path.branchIndex, path.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM path
         JOIN message_contents c ON c.id = path.contentId
@@ -80,21 +81,21 @@ interface MessageDao {
         """
         WITH RECURSIVE path(
             id, conversationId, parentId, activeChildId, role, contentId, preview,
-            contentLength, timestamp, isArchived, isHidden, branchIndex, depth
+            contentLength, timestamp, isArchived, isHidden, branchIndex, model, depth
         ) AS (
             SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role, n.contentId, n.preview,
-                   n.contentLength, n.timestamp, n.isArchived, n.isHidden, n.branchIndex, 0
+                   n.contentLength, n.timestamp, n.isArchived, n.isHidden, n.branchIndex, n.model, 0
             FROM message_nodes n
             WHERE n.id = (SELECT activeLeafNodeId FROM conversations WHERE id = :conversationId)
             UNION ALL
             SELECT p.id, p.conversationId, p.parentId, p.activeChildId, p.role, p.contentId, p.preview,
-                   p.contentLength, p.timestamp, p.isArchived, p.isHidden, p.branchIndex, path.depth + 1
+                   p.contentLength, p.timestamp, p.isArchived, p.isHidden, p.branchIndex, p.model, path.depth + 1
             FROM message_nodes p
             JOIN path ON path.parentId = p.id AND path.conversationId = p.conversationId
         )
         SELECT path.id, path.conversationId, path.parentId, path.activeChildId, path.role,
                path.contentId, path.preview, path.contentLength, path.timestamp,
-               path.isArchived, path.isHidden, path.branchIndex,
+               path.isArchived, path.isHidden, path.branchIndex, path.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM path
         JOIN message_contents c ON c.id = path.contentId
@@ -108,7 +109,7 @@ interface MessageDao {
         """
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -122,7 +123,7 @@ interface MessageDao {
         """
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -147,7 +148,7 @@ interface MessageDao {
         )
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -172,7 +173,85 @@ interface MessageDao {
         )
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
+               c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
+        FROM message_nodes n
+        JOIN message_contents c ON c.id = n.contentId
+        WHERE n.conversationId = :conversationId
+          AND n.id IN (SELECT id FROM reachable)
+        ORDER BY n.timestamp ASC
+        """
+    )
+    fun getReachableRowsFlow(conversationId: String): Flow<List<MessageNodeRow>>
+
+    @Query(
+        """
+        WITH RECURSIVE ancestors(
+            id, conversationId, parentId, activeChildId, role, contentId, preview,
+            contentLength, timestamp, isArchived, isHidden, branchIndex, model, depth
+        ) AS (
+            SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role, n.contentId, n.preview,
+                   n.contentLength, n.timestamp, n.isArchived, n.isHidden, n.branchIndex, n.model, 0
+            FROM message_nodes n
+            WHERE n.conversationId = :conversationId AND n.id = :nodeId
+            UNION ALL
+            SELECT p.id, p.conversationId, p.parentId, p.activeChildId, p.role, p.contentId, p.preview,
+                   p.contentLength, p.timestamp, p.isArchived, p.isHidden, p.branchIndex, p.model, ancestors.depth + 1
+            FROM message_nodes p
+            JOIN ancestors ON ancestors.parentId = p.id AND ancestors.conversationId = p.conversationId
+        )
+        SELECT ancestors.id, ancestors.conversationId, ancestors.parentId, ancestors.activeChildId, ancestors.role,
+               ancestors.contentId, ancestors.preview, ancestors.contentLength, ancestors.timestamp,
+               ancestors.isArchived, ancestors.isHidden, ancestors.branchIndex, ancestors.model,
+               c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
+        FROM ancestors
+        JOIN message_contents c ON c.id = ancestors.contentId
+        WHERE ancestors.isArchived = 0
+        ORDER BY ancestors.depth DESC
+        """
+    )
+    suspend fun getPathToNodeRows(conversationId: String, nodeId: String): List<MessageNodeRow>
+
+    @Query(
+        """
+        WITH RECURSIVE subtree(id) AS (
+            SELECT id
+            FROM message_nodes
+            WHERE conversationId = :conversationId AND id = :rootId
+            UNION ALL
+            SELECT n.id
+            FROM message_nodes n
+            JOIN subtree s ON n.parentId = s.id
+            WHERE n.conversationId = :conversationId
+        )
+        SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
+               n.contentId, n.preview, n.contentLength, n.timestamp,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
+               c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
+        FROM message_nodes n
+        JOIN message_contents c ON c.id = n.contentId
+        WHERE n.conversationId = :conversationId
+          AND n.id IN (SELECT id FROM subtree)
+        ORDER BY n.timestamp ASC
+        """
+    )
+    suspend fun getSubtreeRows(conversationId: String, rootId: String): List<MessageNodeRow>
+
+    @Query(
+        """
+        WITH RECURSIVE reachable(id) AS (
+            SELECT id
+            FROM message_nodes
+            WHERE conversationId = :conversationId AND parentId IS NULL
+            UNION ALL
+            SELECT n.id
+            FROM message_nodes n
+            JOIN reachable r ON n.parentId = r.id
+            WHERE n.conversationId = :conversationId
+        )
+        SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
+               n.contentId, n.preview, n.contentLength, n.timestamp,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -209,7 +288,7 @@ interface MessageDao {
         )
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -229,7 +308,7 @@ interface MessageDao {
         """
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -243,7 +322,7 @@ interface MessageDao {
         """
         SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
                n.contentId, n.preview, n.contentLength, n.timestamp,
-               n.isArchived, n.isHidden, n.branchIndex,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
                c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
         FROM message_nodes n
         JOIN message_contents c ON c.id = n.contentId
@@ -329,8 +408,14 @@ interface MessageDao {
     @Query("DELETE FROM node_artifacts WHERE conversationId = :conversationId")
     suspend fun deleteArtifactsByConversation(conversationId: String)
 
+    @Query("DELETE FROM node_artifacts WHERE conversationId = :conversationId AND nodeId IN (:nodeIds)")
+    suspend fun deleteArtifactsForNodes(conversationId: String, nodeIds: List<String>)
+
     @Query("SELECT contentId FROM node_artifacts WHERE conversationId = :conversationId AND contentId IS NOT NULL")
     suspend fun getArtifactContentIds(conversationId: String): List<String>
+
+    @Query("SELECT contentId FROM node_artifacts WHERE conversationId = :conversationId AND nodeId IN (:nodeIds) AND contentId IS NOT NULL")
+    suspend fun getArtifactContentIdsForNodes(conversationId: String, nodeIds: List<String>): List<String>
 
     @Query("DELETE FROM message_contents WHERE id IN (:contentIds)")
     suspend fun deleteContents(contentIds: List<String>)

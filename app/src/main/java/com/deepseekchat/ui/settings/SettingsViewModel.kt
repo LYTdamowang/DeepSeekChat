@@ -11,11 +11,13 @@ import javax.inject.Inject
 
 data class SettingsState(
     val apiKey: String = "",
+    val siliconFlowApiKey: String = "",
     val selectedModel: String = SettingsManager.DEFAULT_MODEL,
     val reasoningEffort: String = "off",
     val themeMode: String = SettingsManager.THEME_SYSTEM,
     val autoCompress: Boolean = true,
-    val compressThreshold: Int = SettingsManager.DEFAULT_THRESHOLD
+    val compressThreshold: Int = SettingsManager.DEFAULT_THRESHOLD,
+    val autoMemoryExtract: Boolean = true
 )
 
 @HiltViewModel
@@ -25,11 +27,13 @@ class SettingsViewModel @Inject constructor(
 
     private val _state = MutableStateFlow(SettingsState(
         apiKey = settingsManager.getApiKey() ?: "",
+        siliconFlowApiKey = settingsManager.getSiliconFlowApiKey() ?: "",
         selectedModel = settingsManager.getModel(),
         reasoningEffort = settingsManager.getReasoningEffort() ?: "off",
         themeMode = settingsManager.getThemeMode(),
         autoCompress = settingsManager.isAutoCompressEnabled(),
-        compressThreshold = settingsManager.getAutoCompressThreshold()
+        compressThreshold = settingsManager.getAutoCompressThreshold(),
+        autoMemoryExtract = settingsManager.isAutoMemoryExtractEnabled()
     ))
     val state: StateFlow<SettingsState> = _state.asStateFlow()
 
@@ -38,9 +42,15 @@ class SettingsViewModel @Inject constructor(
         _state.update { it.copy(apiKey = key) }
     }
 
+    fun updateSiliconFlowApiKey(key: String) {
+        settingsManager.setSiliconFlowApiKey(key)
+        _state.update { it.copy(siliconFlowApiKey = key) }
+    }
+
     fun updateModel(model: String) {
-        settingsManager.setModel(model)
-        _state.update { it.copy(selectedModel = model) }
+        val normalized = SettingsManager.normalizeModelId(model)
+        settingsManager.setModel(normalized)
+        _state.update { it.copy(selectedModel = normalized) }
     }
 
     fun updateReasoningEffort(effort: String) {
@@ -61,6 +71,11 @@ class SettingsViewModel @Inject constructor(
     fun updateCompressThreshold(threshold: Int) {
         settingsManager.setAutoCompressThreshold(threshold)
         _state.update { it.copy(compressThreshold = threshold) }
+    }
+
+    fun updateAutoMemoryExtract(enabled: Boolean) {
+        settingsManager.setAutoMemoryExtractEnabled(enabled)
+        _state.update { it.copy(autoMemoryExtract = enabled) }
     }
 
     fun getSettingsManager(): SettingsManager = settingsManager

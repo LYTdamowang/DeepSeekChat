@@ -26,7 +26,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FileDownload
@@ -80,6 +82,8 @@ fun SidebarDrawer(
     onNewCharacter: (String) -> Unit = {},
     onSearch: () -> Unit,
     onSettings: () -> Unit,
+    onKnowledgeBases: () -> Unit = {},
+    onMemories: () -> Unit = {},
     viewModel: SidebarViewModel = hiltViewModel(),
     content: @Composable (() -> Unit) -> Unit
 ) {
@@ -479,6 +483,16 @@ fun SidebarDrawer(
                             Spacer(Modifier.width(24.dp))
                             CompactButton(text = "设置", icon = Icons.Default.Settings) {
                                 onSettings(); isOpen = false
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(Modifier.fillMaxWidth()) {
+                            CompactButton(text = "知识库", icon = Icons.AutoMirrored.Filled.MenuBook) {
+                                onKnowledgeBases(); isOpen = false
+                            }
+                            Spacer(Modifier.width(18.dp))
+                            CompactButton(text = "长期记忆", icon = Icons.Default.AutoAwesome) {
+                                onMemories(); isOpen = false
                             }
                         }
                         Spacer(Modifier.height(14.dp))

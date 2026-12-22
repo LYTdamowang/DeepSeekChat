@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.deepseekchat.util.SettingsManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,13 +108,51 @@ fun SettingsScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
             ) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("上下文", style = MaterialTheme.typography.titleMedium)
+                    Text("上下文与记忆", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     SwitchSetting(
                         label = "自动压缩",
                         description = "接近模型上下文上限时自动压缩旧消息。压缩失败时会保留原消息，并提示手动压缩。",
                         checked = state.autoCompress,
                         onCheckedChange = { viewModel.updateAutoCompress(it) }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    SwitchSetting(
+                        label = "自动提炼长期记忆",
+                        description = "每轮普通对话后自动识别个人偏好与背景存入跨会话记忆卡片（角色模式默认隔离）。",
+                        checked = state.autoMemoryExtract,
+                        onCheckedChange = { viewModel.updateAutoMemoryExtract(it) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("知识库语义向量增强（可选）", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "不填写也可免费使用内置离线中文全文检索；填写硅基流动 API Key 后可开启 BAAI/bge-m3 语义混合精排。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = state.siliconFlowApiKey,
+                        onValueChange = { viewModel.updateSiliconFlowApiKey(it) },
+                        label = { Text("硅基流动 API 密钥（可选）") },
+                        placeholder = { Text("sk-...") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
                     )
                 }
             }
@@ -131,7 +170,10 @@ fun SettingsScreen(
                 Column(Modifier.padding(16.dp)) {
                     Text("模型", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    val modelOptions = listOf("deepseek-v4-flash" to "V4 Flash", "deepseek-v4-pro" to "V4 Pro")
+                    val modelOptions = listOf(
+                        SettingsManager.MODEL_FLASH to "V4.1 Flash",
+                        SettingsManager.MODEL_PRO to "V4 Pro"
+                    )
                     DropdownSetting(
                         label = "模型",
                         currentValue = state.selectedModel,
