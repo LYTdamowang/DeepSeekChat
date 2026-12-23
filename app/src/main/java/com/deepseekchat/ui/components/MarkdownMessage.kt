@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -51,8 +53,17 @@ fun MarkdownMessage(
 ) {
     val codeBackground = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f)
     val quoteColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f || isSystemInDarkTheme()
 
-    val blocks = remember(content, isStreaming) { parseMarkdown(content, isStreaming) }
+    val streamCache = remember { StreamingMarkdownCache() }
+    val blocks = remember(content, isStreaming) {
+        if (isStreaming) {
+            streamCache.parseIncremental(content)
+        } else {
+            streamCache.reset()
+            parseMarkdown(content, isStreaming = false)
+        }
+    }
     ClearSelectionOnCopyContainer {
         Column(
             modifier = modifier.fillMaxWidth(),
@@ -64,7 +75,8 @@ fun MarkdownMessage(
                     is MarkdownBlock.Paragraph -> ParagraphBlock(block.text, codeBackground)
                     is MarkdownBlock.ListGroup -> ListBlock(block, codeBackground)
                     is MarkdownBlock.Quote -> QuoteBlock(block.text, quoteColor, codeBackground)
-                    is MarkdownBlock.Code -> CodeBlock(block.code, block.language, codeBackground)
+                    is MarkdownBlock.Code -> CodeBlock(block.code, block.language, codeBackground, isDark)
+                    is MarkdownBlock.Math -> MathBlock(block.formula, codeBackground)
                     is MarkdownBlock.Table -> TableBlock(block.rows, codeBackground)
                     MarkdownBlock.Divider -> DividerBlock()
                 }
@@ -207,9 +219,12 @@ private fun QuoteBlock(text: String, quoteColor: Color, codeBackground: Color) {
 }
 
 @Composable
-private fun CodeBlock(code: String, language: String?, codeBackground: Color) {
+private fun CodeBlock(code: String, language: String?, codeBackground: Color, isDark: Boolean) {
     val codeText = code.trimEnd()
     val languageLabel = language?.takeIf { it.isNotBlank() } ?: "text"
+    val highlighted = remember(codeText, languageLabel, isDark) {
+        CodeSyntaxHighlighter.highlight(codeText, languageLabel, isDark)
+    }
     BlockContainer(
         label = languageLabel,
         copyText = codeText,
@@ -227,7 +242,7 @@ private fun CodeBlock(code: String, language: String?, codeBackground: Color) {
                     .padding(start = 12.dp, top = 12.dp, end = 12.dp, bottom = 12.dp)
             ) {
                 Text(
-                    text = codeText,
+                    text = highlighted,
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
@@ -241,9 +256,51 @@ private fun CodeBlock(code: String, language: String?, codeBackground: Color) {
 }
 
 @Composable
+private fun MathBlock(formula: String, codeBackground: Color) {
+    val cleanFormula = formula.trim()
+    BlockContainer(
+        label = "公式",
+        copyText = cleanFormula,
+        background = codeBackground.copy(alpha = 0.5f)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = cleanFormula,
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    fontFamily = FontFamily.Serif,
+                    fontSize = 16.sp,
+                    lineHeight = 24.sp
+                ),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
 private fun TableBlock(rows: List<List<String>>, codeBackground: Color) {
     val tableText = remember(rows) {
         rows.joinToString("\n") { row -> row.joinToString("\t") }
+    }
+    val colCount = remember(rows) { rows.maxOfOrNull { it.size } ?: 0 }
+    val colWidths = remember(rows, colCount) {
+        (0 until colCount).map { colIdx ->
+            var maxVisualChars = 0f
+            for (row in rows) {
+                val cell = row.getOrNull(colIdx)?.trim().orEmpty()
+                val visual = cell.fold(0f) { acc, ch ->
+                    acc + if (ch.code > 0x7F) 1.85f else 1.0f
+                }
+                if (visual > maxVisualChars) maxVisualChars = visual
+            }
+            (maxVisualChars * 7.2f + 22f).coerceIn(82f, 210f).dp
+        }
     }
     BlockContainer(
         label = "\u8868\u683c",
@@ -258,16 +315,21 @@ private fun TableBlock(rows: List<List<String>>, codeBackground: Color) {
         ) {
             rows.forEachIndexed { rowIndex, row ->
                 Row(
-                    modifier = Modifier.background(
-                        if (rowIndex == 0) codeBackground else Color.Transparent
-                    )
+                    modifier = Modifier
+                        .height(IntrinsicSize.Min)
+                        .background(
+                            if (rowIndex == 0) codeBackground else Color.Transparent
+                        )
                 ) {
-                    row.forEach { cell ->
+                    for (colIdx in 0 until colCount) {
+                        val cell = row.getOrNull(colIdx).orEmpty()
                         Box(
                             modifier = Modifier
-                                .widthIn(min = 92.dp, max = 180.dp)
+                                .width(colWidths[colIdx])
+                                .fillMaxHeight()
                                 .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
-                                .padding(horizontal = 8.dp, vertical = 7.dp)
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.CenterStart
                         ) {
                             Text(
                                 text = inlineMarkdown(cell.trim(), codeBackground),
@@ -464,6 +526,14 @@ private fun parseMarkdown(content: String, isStreaming: Boolean): List<MarkdownB
             val parsedCode = parseCodeBlock(lines, index)
             blocks.add(parsedCode.block)
             index = parsedCode.nextIndex
+            continue
+        }
+
+        if (trimmed.startsWith("$$")) {
+            flushParagraph()
+            val parsedMath = parseMathBlock(lines, index)
+            blocks.add(parsedMath.block)
+            index = parsedMath.nextIndex
             continue
         }
 
@@ -676,7 +746,102 @@ private fun isTableStart(
 private fun parseTableRow(line: String): List<String> =
     line.trim().trim('|').split('|').map { it.trim() }
 
+private fun parseMathBlock(
+    lines: List<String>,
+    startIndex: Int
+): ParsedMathBlock {
+    val firstLine = lines[startIndex].trim()
+    val afterOpen = firstLine.removePrefix("$$")
+    if (afterOpen.trimEnd().endsWith("$$") && afterOpen.trim().length > 2) {
+        val singleLine = afterOpen.trimEnd().removeSuffix("$$").trim()
+        return ParsedMathBlock(MarkdownBlock.Math(singleLine), startIndex + 1)
+    }
+    val formula = StringBuilder()
+    if (afterOpen.isNotBlank()) formula.append(afterOpen.trim())
+    var index = startIndex + 1
+    while (index < lines.size) {
+        val current = lines[index].trim()
+        if (current.endsWith("$$")) {
+            val beforeClose = current.removeSuffix("$$").trim()
+            if (beforeClose.isNotEmpty()) {
+                if (formula.isNotEmpty()) formula.append('\n')
+                formula.append(beforeClose)
+            }
+            return ParsedMathBlock(MarkdownBlock.Math(formula.toString()), index + 1)
+        }
+        if (formula.isNotEmpty()) formula.append('\n')
+        formula.append(lines[index])
+        index++
+    }
+    return ParsedMathBlock(MarkdownBlock.Math(formula.toString()), lines.size)
+}
+
+private class StreamingMarkdownCache {
+    private var lastContent: String = ""
+    private var stableLength: Int = 0
+    private var stableBlocks: List<MarkdownBlock> = emptyList()
+
+    fun reset() {
+        lastContent = ""
+        stableLength = 0
+        stableBlocks = emptyList()
+    }
+
+    fun parseIncremental(content: String): List<MarkdownBlock> {
+        if (content.isEmpty()) {
+            reset()
+            return emptyList()
+        }
+        val canReuse = stableLength > 0 &&
+            content.length >= stableLength &&
+            content.startsWith(lastContent.substring(0, stableLength))
+        if (!canReuse) {
+            stableLength = 0
+            stableBlocks = emptyList()
+        }
+        val tail = content.substring(stableLength)
+        val safeSplitInTail = findSafeBlockSplit(tail)
+        if (safeSplitInTail > 0) {
+            val newlyStable = tail.substring(0, safeSplitInTail)
+            val addedBlocks = parseMarkdown(newlyStable, isStreaming = false)
+            stableBlocks = stableBlocks + addedBlocks
+            stableLength += safeSplitInTail
+        }
+        lastContent = content
+        val remainder = content.substring(stableLength)
+        val tailBlocks = if (remainder.isBlank()) {
+            emptyList()
+        } else {
+            parseMarkdown(remainder, isStreaming = true)
+        }
+        return (stableBlocks + tailBlocks).ifEmpty { listOf(MarkdownBlock.Paragraph(content)) }
+    }
+
+    private fun findSafeBlockSplit(text: String): Int {
+        var inCodeFence = false
+        var inMathFence = false
+        var lastSafeIndex = 0
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            val lineEnd = text.indexOf('\n', i).let { if (it < 0) n else it }
+            val trimmed = text.substring(i, lineEnd).trim()
+            if (trimmed.startsWith("```")) {
+                inCodeFence = !inCodeFence
+            } else if (!inCodeFence && trimmed == "$$") {
+                inMathFence = !inMathFence
+            } else if (!inCodeFence && !inMathFence && trimmed.isEmpty() && lineEnd < n) {
+                lastSafeIndex = lineEnd + 1
+            }
+            if (lineEnd >= n) break
+            i = lineEnd + 1
+        }
+        return lastSafeIndex
+    }
+}
+
 private data class ParsedCodeBlock(val block: MarkdownBlock.Code, val nextIndex: Int)
+private data class ParsedMathBlock(val block: MarkdownBlock.Math, val nextIndex: Int)
 private data class ParsedTableBlock(val block: MarkdownBlock.Table, val nextIndex: Int)
 private data class ParsedListBlock(val block: MarkdownBlock.ListGroup, val nextIndex: Int)
 
@@ -694,6 +859,7 @@ private sealed interface MarkdownBlock {
     data class ListGroup(val items: List<MarkdownListItem>) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
     data class Code(val code: String, val language: String?) : MarkdownBlock
+    data class Math(val formula: String) : MarkdownBlock
     data class Table(val rows: List<List<String>>) : MarkdownBlock
     object Divider : MarkdownBlock
 }
