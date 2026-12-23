@@ -141,15 +141,17 @@ class ContextCompressor @Inject constructor(
 
         val apiKey = settingsManager.getApiKey()
             ?: throw IllegalStateException("未设置 API Key，无法生成摘要")
+        val baseUrl = settingsManager.getBaseUrl()
+        val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
 
         val request = ChatRequest(
             model = settingsManager.getModel(),
             messages = listOf(MessageDto("user", summaryPrompt)),
             stream = true,
-            thinking = ThinkingConfig("disabled")
+            thinking = if (isOfficial) ThinkingConfig("disabled") else null
         )
         val response = StringBuilder()
-        api.streamChat(apiKey, request).collect { event ->
+        api.streamChat(apiKey, request, baseUrl).collect { event ->
             when (event) {
                 is StreamEvent.Content -> response.append(event.token)
                 is StreamEvent.Reasoning -> Unit

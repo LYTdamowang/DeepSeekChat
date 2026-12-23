@@ -8,6 +8,7 @@ import com.deepseekchat.data.local.dao.KnowledgeDao
 import com.deepseekchat.data.local.dao.MemoryDao
 import com.deepseekchat.data.local.dao.MessageDao
 import com.deepseekchat.util.ReasoningStorage
+import com.deepseekchat.util.SecureKeyStore
 import com.deepseekchat.util.SettingsManager
 import dagger.Module
 import dagger.Provides
@@ -48,8 +49,11 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideSettingsManager(@ApplicationContext context: Context): SettingsManager {
-        return SettingsManager(context)
+    fun provideSettingsManager(
+        @ApplicationContext context: Context,
+        secureKeyStore: SecureKeyStore
+    ): SettingsManager {
+        return SettingsManager(context, secureKeyStore)
     }
 
     @Provides

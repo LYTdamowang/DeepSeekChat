@@ -153,7 +153,9 @@ class ChatRepository @Inject constructor(
             val effectiveModel = SettingsManager.normalizeModelId(
                 modelOverride?.takeIf { it.isNotBlank() } ?: settingsManager.getModel()
             )
-            val systemPrompt = buildSystemPrompt(conversation, effectiveModel, conversationId)
+            val baseUrl = settingsManager.getBaseUrl()
+            val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
+            val systemPrompt = buildSystemPrompt(conversation, effectiveModel, conversationId, isOfficial)
             val maxTokens = settingsManager.getModelMaxTokens(effectiveModel)
 
             var activeMessages = if (useBranchParent) {
@@ -217,15 +219,24 @@ class ChatRepository @Inject constructor(
 
             val effort = settingsManager.getReasoningEffort()
             val reasoningEnabled = effort != null && effort != "off"
+            val temperature = if (isOfficial && reasoningEnabled) null else settingsManager.getTemperature()
+            val topP = if (isOfficial && reasoningEnabled) null else settingsManager.getTopP()
             val request = ChatRequest(
                 model = effectiveModel,
                 messages = messages,
                 stream = true,
-                thinking = if (reasoningEnabled) ThinkingConfig("enabled") else ThinkingConfig("disabled"),
-                reasoningEffort = if (reasoningEnabled) effort else null
+                thinking = when {
+                    isOfficial -> if (reasoningEnabled) ThinkingConfig("enabled") else ThinkingConfig("disabled")
+                    reasoningEnabled -> ThinkingConfig("enabled")
+                    else -> null
+                },
+                reasoningEffort = if (reasoningEnabled) effort else null,
+                temperature = temperature,
+                topP = topP,
+                maxTokens = settingsManager.getMaxOutputTokens()
             )
 
-            api.streamChat(apiKey, request).collect { event ->
+            api.streamChat(apiKey, request, baseUrl).collect { event ->
                 when (event) {
                     is StreamEvent.Content -> contentBuilder.append(event.token)
                     is StreamEvent.Reasoning -> Unit
@@ -297,7 +308,8 @@ class ChatRepository @Inject constructor(
     private suspend fun buildSystemPrompt(
         conversation: ConversationEntity?,
         model: String,
-        conversationId: String
+        conversationId: String,
+        isOfficial: Boolean = true
     ): String {
         val effort = settingsManager.getReasoningEffort() ?: "off"
         val isCharacter = conversation?.type == "character" || !conversation?.characterPrompt.isNullOrBlank()
@@ -306,8 +318,12 @@ class ChatRepository @Inject constructor(
         } else {
             val today = java.text.SimpleDateFormat("yyyy-MM-dd EEEE", java.util.Locale.getDefault())
                 .format(java.util.Date())
-            "You are $model running on DeepSeek API. Today is $today. " +
-                "Reasoning mode: $effort. Answer concisely and accurately."
+            val identity = if (isOfficial) {
+                "You are $model running on DeepSeek API."
+            } else {
+                "You are $model."
+            }
+            "$identity Today is $today. Reasoning mode: $effort. Answer concisely and accurately."
         }
         val memoryBlock = memoryRepository.getPromptMemoryBlock(
             isCharacterConversation = isCharacter,

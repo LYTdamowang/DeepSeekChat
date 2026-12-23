@@ -1,12 +1,14 @@
 package com.deepseekchat.data.remote
 
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
 data class ThinkingConfig(val type: String)
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ChatRequest(
     val model: String,
@@ -15,7 +17,22 @@ data class ChatRequest(
     val stream: Boolean = true,
     val thinking: ThinkingConfig? = null,
     @SerialName("reasoning_effort")
-    val reasoningEffort: String? = null
+    val reasoningEffort: String? = null,
+    val temperature: Double? = null,
+    @SerialName("top_p")
+    val topP: Double? = null,
+    @SerialName("max_tokens")
+    val maxTokens: Int? = null
+)
+
+@Serializable
+data class ModelsListResponse(
+    val data: List<ModelInfoDto> = emptyList()
+)
+
+@Serializable
+data class ModelInfoDto(
+    val id: String
 )
 
 @Serializable
