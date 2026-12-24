@@ -87,6 +87,9 @@ interface KnowledgeDao {
     @Query("SELECT * FROM kb_chunks WHERE docId = :docId ORDER BY chunkIndex ASC")
     suspend fun getChunksForDocument(docId: String): List<KbChunkEntity>
 
+    @Query("SELECT * FROM kb_chunks WHERE docId = :docId AND chunkIndex BETWEEN :minIndex AND :maxIndex ORDER BY chunkIndex ASC")
+    suspend fun getNeighborChunks(docId: String, minIndex: Int, maxIndex: Int): List<KbChunkEntity>
+
     @Query("UPDATE kb_chunks SET embeddingBlob = :embeddingBlob WHERE rowid = :rowid")
     suspend fun updateChunkEmbedding(rowid: Long, embeddingBlob: ByteArray?)
 

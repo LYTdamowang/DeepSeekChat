@@ -15,7 +15,10 @@ import com.deepseekchat.data.local.entity.KbDocumentEntity
 import com.deepseekchat.data.local.entity.KnowledgeBaseEntity
 import com.deepseekchat.data.local.entity.MemoryCardEntity
 import com.deepseekchat.data.local.entity.MessageContentEntity
+import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.local.entity.MessageNodeEntity
+import com.deepseekchat.data.local.entity.MessageSearchEntity
+import com.deepseekchat.data.local.entity.MessageSearchFtsEntity
 import com.deepseekchat.data.local.entity.NodeArtifactEntity
 
 @Database(
@@ -28,10 +31,12 @@ import com.deepseekchat.data.local.entity.NodeArtifactEntity
         KbDocumentEntity::class,
         KbChunkEntity::class,
         KbChunkFtsEntity::class,
-        MemoryCardEntity::class
+        MemoryCardEntity::class,
+        MessageSearchEntity::class,
+        MessageSearchFtsEntity::class
     ],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
@@ -118,6 +123,38 @@ abstract class AppDatabase : RoomDatabase() {
                         PRIMARY KEY(`id`)
                     )
                     """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `message_search_entries` (
+                        `rowid` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `nodeId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `tokenizedText` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_message_search_entries_nodeId` ON `message_search_entries` (`nodeId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_search_entries_conversationId` ON `message_search_entries` (`conversationId`)")
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS `message_search_fts` USING FTS4(`tokenizedText` TEXT NOT NULL, content=`message_search_entries`)"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_message_search_fts_BEFORE_UPDATE BEFORE UPDATE ON `message_search_entries` BEGIN DELETE FROM `message_search_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_message_search_fts_BEFORE_DELETE BEFORE DELETE ON `message_search_entries` BEGIN DELETE FROM `message_search_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_message_search_fts_AFTER_UPDATE AFTER UPDATE ON `message_search_entries` BEGIN INSERT INTO `message_search_fts`(`docid`, `tokenizedText`) VALUES (NEW.`rowid`, NEW.`tokenizedText`); END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_message_search_fts_AFTER_INSERT AFTER INSERT ON `message_search_entries` BEGIN INSERT INTO `message_search_fts`(`docid`, `tokenizedText`) VALUES (NEW.`rowid`, NEW.`tokenizedText`); END"
                 )
             }
         }

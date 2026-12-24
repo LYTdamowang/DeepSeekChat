@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
@@ -41,7 +42,9 @@ data class RagCitationItem(
     val pageNumber: Int? = null,
     val chunkIndex: Int,
     val score: Double,
-    val excerpt: String
+    val excerpt: String,
+    @Transient
+    val promptContext: String? = null
 )
 
 data class RagSearchResult(
@@ -237,6 +240,16 @@ class KnowledgeRepository @Inject constructor(
         }
     }
 
+    fun isChitChatOrMetaQuery(question: String): Boolean {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.any { it.isDigit() } || Regex("[A-Za-z]{2,}").containsMatchIn(trimmed)) {
+            return false
+        }
+        val normalized = trimmed.replace(Regex("[\\s，。！？、,.!?~～]+"), "")
+        return normalized in CHITCHAT_PHRASES
+    }
+
     suspend fun rewriteQueryIfNeeded(
         apiKey: String,
         userQuestion: String,
@@ -261,22 +274,56 @@ class KnowledgeRepository @Inject constructor(
             用户最新提问：$userQuestion
         """.trimIndent()
 
+        val baseUrl = settingsManager.getBaseUrl()
+        val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
         val rewritten = withTimeoutOrNull(3_500L) {
             val sb = StringBuilder()
             val req = ChatRequest(
-                model = SettingsManager.MODEL_FLASH,
+                model = settingsManager.getAuxiliaryModel(),
                 messages = listOf(MessageDto("user", prompt)),
                 stream = true,
-                thinking = ThinkingConfig("disabled")
+                thinking = if (isOfficial) ThinkingConfig("disabled") else null
             )
             runCatching {
-                api.streamChat(apiKey, req).collect { event ->
+                api.streamChat(apiKey, req, baseUrl).collect { event ->
                     if (event is StreamEvent.Content) sb.append(event.token)
                 }
             }
             sb.toString().trim().lineSequence().firstOrNull()?.trim()
         }
         return rewritten?.takeIf { it.isNotBlank() && it.length <= 150 } ?: userQuestion
+    }
+
+    suspend fun expandQueryForFallback(
+        apiKey: String,
+        userQuestion: String
+    ): String? {
+        if (userQuestion.isBlank() || userQuestion.length > 200) return null
+        val prompt = """
+            用户刚才的知识库检索未命中相关片段。请围绕以下问题生成 3 到 5 个核心同义词、口语替代词或英文专业缩写，用于二次补搜。
+            要求：仅输出以空格分隔的关键词短语，不要解释、不要标点、不超过 40 字。
+
+            用户问题：$userQuestion
+        """.trimIndent()
+
+        val baseUrl = settingsManager.getBaseUrl()
+        val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
+        val expanded = withTimeoutOrNull(3_500L) {
+            val sb = StringBuilder()
+            val req = ChatRequest(
+                model = settingsManager.getAuxiliaryModel(),
+                messages = listOf(MessageDto("user", prompt)),
+                stream = true,
+                thinking = if (isOfficial) ThinkingConfig("disabled") else null
+            )
+            runCatching {
+                api.streamChat(apiKey, req, baseUrl).collect { event ->
+                    if (event is StreamEvent.Content) sb.append(event.token)
+                }
+            }
+            sb.toString().trim().lineSequence().firstOrNull()?.trim()
+        }
+        return expanded?.takeIf { it.isNotBlank() && it.length <= 100 }
     }
 
     suspend fun search(
@@ -289,9 +336,10 @@ class KnowledgeRepository @Inject constructor(
         }
 
         val queryTokens = ChineseTokenizer.extractQueryTokens(query)
+        val exactPhrases = ChineseTokenizer.extractExactPhrases(query)
         val ftsQuery = ChineseTokenizer.buildFtsMatchQuery(query)
         val ftsCandidates = if (ftsQuery != null) {
-            runCatching { knowledgeDao.searchChunksFts(kbIds, ftsQuery, topK * 12) }
+            runCatching { knowledgeDao.searchChunksFts(kbIds, ftsQuery, topK * 15) }
                 .getOrElse { emptyList() }
         } else {
             emptyList()
@@ -307,12 +355,12 @@ class KnowledgeRepository @Inject constructor(
         val bm25ByRowId = bm25Base.indices.associate { idx ->
             bm25Base[idx].rowid to bm25ScoresRaw[idx]
         }
-        val maxBm25 = (bm25ByRowId.values.maxOrNull() ?: 0.0).coerceAtLeast(1e-6)
 
         val embeddedChunks = allChunks.filter { it.embeddingBlob != null }
         val sfKey = settingsManager.getSiliconFlowApiKey()
         var semanticScoresByRowId: Map<Long, Double> = emptyMap()
         var usedSemantic = false
+        var semanticGatePassed = false
         var notice: String? = null
 
         if (sfKey != null && embeddedChunks.isNotEmpty()) {
@@ -322,14 +370,13 @@ class KnowledgeRepository @Inject constructor(
                     val vectors = embeddedChunks.map { EmbeddingClient.fromByteArray(it.embeddingBlob!!) }
                     val vecScores = vectors.map { EmbeddingClient.dotProduct(qVec, it) }
                     val topVecScore = vecScores.maxOrNull() ?: 0.0
-                    val gatePassed = EmbeddingClient.passesZScoreGate(topVecScore, vectors)
-                    if (gatePassed || bm25ByRowId.values.any { it > 0.0 }) {
-                        semanticScoresByRowId = embeddedChunks.indices.associate { idx ->
-                            embeddedChunks[idx].rowid to vecScores[idx].coerceAtLeast(0.0)
-                        }
-                        usedSemantic = true
-                    } else {
-                        notice = "知识库语义相关度较低，已跳过无关片段"
+                    semanticGatePassed = EmbeddingClient.passesZScoreGate(topVecScore, vectors)
+                    semanticScoresByRowId = embeddedChunks.indices.associate { idx ->
+                        embeddedChunks[idx].rowid to vecScores[idx].coerceAtLeast(0.0)
+                    }
+                    usedSemantic = true
+                    if (!semanticGatePassed) {
+                        notice = "知识库语义相关度较低，已过滤弱相关片段"
                     }
                 }
             }.onFailure { err ->
@@ -337,56 +384,101 @@ class KnowledgeRepository @Inject constructor(
             }
         }
 
-        if (!usedSemantic && notice != null && bm25ByRowId.values.none { it > 0.0 }) {
-            return@withContext RagSearchResult(query, emptyList(), usedSemanticSearch = false, notice = notice)
-        }
-
         val scoredChunks = allChunks.mapNotNull { chunk ->
-            val bm25Norm = ((bm25ByRowId[chunk.rowid] ?: 0.0) / maxBm25).coerceIn(0.0, 1.0)
+            val rawBm25 = bm25ByRowId[chunk.rowid] ?: 0.0
+            val coverage = ChineseTokenizer.computeQueryCoverage(queryTokens, chunk.tokenizedText)
+            val exactBonus = ChineseTokenizer.computeExactPhraseBonus(exactPhrases, chunk.content)
+            val offlineScore = ChineseTokenizer.computeCalibratedOfflineScore(rawBm25, coverage, exactBonus)
+            val lexicalPassed = ChineseTokenizer.passesOfflineGate(rawBm25, coverage, exactBonus)
             val semScore = semanticScoresByRowId[chunk.rowid] ?: 0.0
-            val finalScore = if (usedSemantic) {
-                if (chunk.rowid in semanticScoresByRowId) {
-                    0.72 * semScore + 0.28 * bm25Norm
-                } else {
-                    0.35 * bm25Norm
-                }
+
+            val finalScore = if (usedSemantic && chunk.rowid in semanticScoresByRowId) {
+                0.70 * semScore + 0.30 * offlineScore
             } else {
-                bm25Norm
+                offlineScore
             }
-            if (finalScore <= 0.01) null else chunk to finalScore
+
+            val keep = if (usedSemantic) {
+                (semanticGatePassed && chunk.rowid in semanticScoresByRowId && finalScore >= MIN_HYBRID_SCORE) ||
+                    (lexicalPassed && offlineScore >= MIN_OFFLINE_SCORE)
+            } else {
+                lexicalPassed && offlineScore >= MIN_OFFLINE_SCORE
+            }
+            if (!keep) null else chunk to finalScore.coerceIn(0.0, 0.99)
         }
             .sortedByDescending { it.second }
             .take(topK)
 
+        if (scoredChunks.isEmpty() && notice == null) {
+            notice = "知识库未命中高相关片段，已按通用模式回答"
+        }
+
         val citations = scoredChunks.mapIndexed { idx, (chunk, score) ->
+            val stitchedContext = buildStitchedContext(chunk)
             RagCitationItem(
                 refIndex = idx + 1,
                 sourceName = chunk.sourceName,
                 pageNumber = chunk.pageNumber,
                 chunkIndex = chunk.chunkIndex,
                 score = score,
-                excerpt = chunk.content
+                excerpt = chunk.content,
+                promptContext = stitchedContext
             )
         }
         RagSearchResult(
             queryUsed = query,
             hits = citations,
             usedSemanticSearch = usedSemantic,
-            notice = notice
+            notice = if (citations.isNotEmpty() && semanticGatePassed) null else notice
         )
+    }
+
+    private suspend fun buildStitchedContext(chunk: KbChunkEntity): String {
+        val neighbors = runCatching {
+            knowledgeDao.getNeighborChunks(
+                docId = chunk.docId,
+                minIndex = (chunk.chunkIndex - 1).coerceAtLeast(0),
+                maxIndex = chunk.chunkIndex + 1
+            )
+        }.getOrElse { emptyList() }
+        if (neighbors.size <= 1) return chunk.content
+
+        val prev = neighbors.firstOrNull { it.chunkIndex == chunk.chunkIndex - 1 }
+            ?.content?.trim()?.takeLast(NEIGHBOR_SNIPPET_CHARS)
+        val next = neighbors.firstOrNull { it.chunkIndex == chunk.chunkIndex + 1 }
+            ?.content?.trim()?.take(NEIGHBOR_SNIPPET_CHARS)
+
+        return buildString {
+            if (!prev.isNullOrBlank()) {
+                append("（前文摘录）").append(prev).append("\n")
+            }
+            append(chunk.content)
+            if (!next.isNullOrBlank()) {
+                append("\n（后文摘录）").append(next)
+            }
+        }
     }
 
     fun formatPromptContext(hits: List<RagCitationItem>): String {
         if (hits.isEmpty()) return ""
         val blocks = hits.joinToString("\n\n") { item ->
             val pageInfo = item.pageNumber?.let { " 第${it}页" }.orEmpty()
-            "[#${item.refIndex}] 来源：${item.sourceName}$pageInfo（块#${item.chunkIndex}）\n${item.excerpt}"
+            val body = item.promptContext?.takeIf { it.isNotBlank() } ?: item.excerpt
+            "[#${item.refIndex}] 来源：${item.sourceName}$pageInfo（块#${item.chunkIndex}）\n$body"
         }
         return """
             [本地个人知识库检索结果]
-            以下是从用户个人知识库召回的参考片段。若内容与问题相关，请基于这些片段准确回答，并在对应句末用 [#序号] 标注引用出处（例如 [#1]）；若检索片段与当前问题无关或不足以回答，请明确说明并结合常识谨慎补充，不要编造不存在的引用编号。
+            以下是从用户个人知识库召回的参考片段（含邻近上下文摘录）。若内容与问题相关，请基于这些片段准确回答，并在对应句末用 [#序号] 标注引用出处（例如 [#1]）；若检索片段与当前问题无关或不足以回答，请明确说明并结合常识谨慎补充，不要编造不存在的引用编号。
 
             $blocks
+        """.trimIndent()
+    }
+
+    fun formatStrictMissPrompt(): String {
+        return """
+            [知识库严格模式提示]
+            当前已开启「仅基于知识库回答（严格模式）」，但用户选中的个人知识库中未检索到足够相关的内容。
+            请直接、礼貌地告知用户“当前选中的知识库未检索到足够依据，暂不基于猜测作答”，并建议用户确认是否选对了专题知识库或换个关键词提问。不要编造文档中不存在的事实或引用编号。
         """.trimIndent()
     }
 
@@ -425,5 +517,16 @@ class KnowledgeRepository @Inject constructor(
         const val ARTIFACT_RAG_CITATION = "rag_citation"
         private const val MIN_CHUNK_CHARS = 20
         private const val DEFAULT_TOP_K = 4
+        private const val MIN_OFFLINE_SCORE = 0.20
+        private const val MIN_HYBRID_SCORE = 0.24
+        private const val NEIGHBOR_SNIPPET_CHARS = 220
+
+        private val CHITCHAT_PHRASES = setOf(
+            "你好", "您好", "嗨", "哈喽", "在吗", "早上好", "下午好", "晚上好", "晚安",
+            "谢谢", "感谢", "多谢", "辛苦了", "好的", "好", "嗯", "行", "收到", "明白",
+            "知道了", "继续", "接着说", "再说说", "展开说说", "总结一下", "再简短一点",
+            "再详细一点", "润色一下", "翻译成英文", "翻译成中文", "再试一次", "重来",
+            "ok", "hi", "hello", "thanks", "thankyou", "bye", "再见"
+        )
     }
 }

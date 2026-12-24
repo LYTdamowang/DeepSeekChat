@@ -194,7 +194,7 @@ class ChatRepository @Inject constructor(
                 } else {
                     activeMessages.lastOrNull { it.role == "user" && !it.isHidden }?.content.orEmpty()
                 }
-                if (rawQuestion.isNotBlank()) {
+                if (rawQuestion.isNotBlank() && !knowledgeRepository.isChitChatOrMetaQuery(rawQuestion)) {
                     onRagStatus("正在检索个人知识库...")
                     val historyBeforeQuestion = activeMessages.dropLast(1)
                     val searchQuery = knowledgeRepository.rewriteQueryIfNeeded(
@@ -202,14 +202,34 @@ class ChatRepository @Inject constructor(
                         userQuestion = rawQuestion,
                         recentMessages = historyBeforeQuestion
                     )
-                    val ragOutcome = knowledgeRepository.search(searchQuery, selectedKbIds)
+                    var ragOutcome = knowledgeRepository.search(searchQuery, selectedKbIds)
+                    if (ragOutcome.hits.isEmpty()) {
+                        onRagStatus("未直接命中，正在扩展同义词补搜...")
+                        val expandedQuery = knowledgeRepository.expandQueryForFallback(apiKey, rawQuestion)
+                        if (expandedQuery != null && expandedQuery != searchQuery) {
+                            ragOutcome = knowledgeRepository.search(expandedQuery, selectedKbIds)
+                        }
+                    }
                     ragHits = ragOutcome.hits
                     if (ragHits.isNotEmpty()) {
                         val ragPrompt = knowledgeRepository.formatPromptContext(ragHits)
                         messages = injectRagContextIntoMessages(messages, ragPrompt)
+                        onRagStatus(null)
+                        ragOutcome.notice?.let { onRagNotice(it) }
+                    } else {
+                        onRagStatus(null)
+                        if (settingsManager.isRagStrictMode()) {
+                            messages = injectRagContextIntoMessages(
+                                messages,
+                                knowledgeRepository.formatStrictMissPrompt()
+                            )
+                            onRagNotice("严格模式：当前知识库未命中相关片段")
+                        } else {
+                            val missNotice = ragOutcome.notice
+                                ?: "知识库未命中高相关片段，已按通用模式回答"
+                            onRagNotice(missNotice)
+                        }
                     }
-                    onRagStatus(null)
-                    ragOutcome.notice?.let { onRagNotice(it) }
                 }
             }
 

@@ -93,4 +93,7 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET activeLeafNodeId = :activeLeafNodeId, updatedAt = :updatedAt WHERE id = :conversationId")
     suspend fun updateActiveLeaf(conversationId: String, activeLeafNodeId: String?, updatedAt: Long)
+
+    @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :conversationId")
+    suspend fun touch(conversationId: String, updatedAt: Long)
 }

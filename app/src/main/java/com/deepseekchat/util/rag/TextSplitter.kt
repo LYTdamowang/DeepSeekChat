@@ -1,15 +1,22 @@
 package com.deepseekchat.util.rag
 
 /**
- * Port of ai-service/service/text_splitter.py:
+ * Port of ai-service/service/text_splitter.py enhanced with semantic boundary snapping:
  * - splitByHeading: splits Markdown/structured docs by '##' headings.
- * - splitText: fixed-size sliding window chunking with character overlap.
+ * - splitText: recursive boundary-aware sliding window chunking with character overlap.
  */
 object TextSplitter {
 
     data class HeadingBlock(
         val title: String,
         val content: String
+    )
+
+    private val boundaryGroups = listOf(
+        listOf("\n\n"),
+        listOf("\n"),
+        listOf("。", "！", "？", "；"),
+        listOf(". ", "! ", "? ", "; ")
     )
 
     fun splitText(
@@ -21,16 +28,42 @@ object TextSplitter {
         require(overlap in 0 until chunkSize) { "overlap 必须小于 chunkSize" }
         if (text.isEmpty()) return emptyList()
 
-        val step = chunkSize - overlap
         val chunks = mutableListOf<String>()
         var start = 0
         while (start < text.length) {
-            val end = minOf(start + chunkSize, text.length)
+            val hardEnd = minOf(start + chunkSize, text.length)
+            val end = if (hardEnd < text.length) {
+                findPreferredBoundary(text, start, hardEnd) ?: hardEnd
+            } else {
+                hardEnd
+            }
             chunks.add(text.substring(start, end))
             if (end >= text.length) break
-            start += step
+            val nextStart = maxOf(start + 1, end - overlap)
+            start = nextStart
         }
         return chunks
+    }
+
+    private fun findPreferredBoundary(text: String, start: Int, hardEnd: Int): Int? {
+        val windowLen = hardEnd - start
+        val searchFrom = start + (windowLen * 0.50).toInt()
+        if (searchFrom >= hardEnd) return null
+        val slice = text.substring(searchFrom, hardEnd)
+        for (markers in boundaryGroups) {
+            var bestEnd = -1
+            for (marker in markers) {
+                val idx = slice.lastIndexOf(marker)
+                if (idx >= 0) {
+                    val candidateEnd = searchFrom + idx + marker.length
+                    if (candidateEnd > bestEnd && candidateEnd <= hardEnd) {
+                        bestEnd = candidateEnd
+                    }
+                }
+            }
+            if (bestEnd > searchFrom) return bestEnd
+        }
+        return null
     }
 
     fun splitByHeading(text: String): List<HeadingBlock> {
