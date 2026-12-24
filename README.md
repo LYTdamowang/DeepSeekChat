@@ -12,10 +12,10 @@
 - **可回溯多步工作流（对话树 × Agent 检查点）** — 输入框上方「⚡ 多步」开关触发动态 `1..N` 步执行（默认上限 6 步，设置页可调 `2/4/6/8/10`），内置 6 个可插拔只读端侧工具（联网搜索、网页正文抓取、个人知识库检索、长期记忆查询、精确计算与日期、附件分段精读）与重复调用防死循环拦截；支持在聊天页及对话树节点内展开执行轨迹、**勾选/剔除单条 RAG/记忆/搜索片段**、**编辑中间产物续跑**、**从已接入模型列表切换模型重跑指定步骤**，以及步骤级 A/B 对比
 - **个人知识库（内置 RAG）** — 支持按专题新建多个永久知识库，自动清洗页眉页脚与句/段语义切块；默认内置离线 SQLite FTS4 中文停用词分词 + BM25 校准排序与门控，可选配硅基流动 `BAAI/bge-m3` 语义向量混合精排；支持闲聊跳过、Query 改写、未命中同义词扩展补搜、邻近块上下文拼接、严格模式拒答、`[#序号]` 引用溯源与 ZIP 备份迁移
 - **跨会话长期记忆** — 支持自动总结提炼与手动管理记忆卡片，普通会话自动注入，角色扮演模式默认隔离并支持单独开关
-- **自定义接口与参数** — 升级为**多 API 服务商 / 中转站档案管理**（默认 DeepSeek 官方，支持同时添加保存多套硅基流动及任意 OpenAI 兼容中转站，独立 `AES-256-GCM` 加密存储互不覆盖）；支持通过 `/v1/models` 一键拉取模型、手动输入模型 ID，调节 `temperature` / `top_p` / 最大输出 Token，并支持在多步工作流「换模型重跑」时跨服务商选模型
+- **自定义接口与参数** — 升级为**多 API 服务商 / 中转站档案管理**（默认 DeepSeek 官方，支持同时添加保存多套硅基流动及任意 OpenAI 兼容中转站，独立 `AES-256-GCM` 加密存储互不覆盖）；兼容多种 `/models` 返回格式与分页游标拉取（支持大列表实时搜索选择器 `ModelPickerDialog`）、手动输入模型 ID，调节 `temperature` / `top_p` / 最大输出 Token，并支持在多步工作流「换模型重跑」时跨服务商选模型
 - **API Key 安全存储** — 使用 Android Keystore（AES-256-GCM）硬件级加密本地密钥，并自动无损迁移老版本明文配置
 - **上下文压缩** — 接近模型上下文上限（默认 90% `maxTokens`）时自动调用模型生成摘要压缩历史对话，压缩失败保留原消息
-- **联网搜索** — 解析并展示导入的 DeepSeek 联网搜索结果
+- **联网搜索** — 双层检索方案：支持可选配 **Tavily / 博查 Bocha / Serper** 官方 JSON 搜索 API（设置页一键连通性测试），免配置默认走修复后的必应移动端 HTML / RSS + 相关性过滤与 DuckDuckGo 快速超时兜底；同时兼容导入的 DeepSeek 联网搜索结果展示
 - **导入导出** — 支持 DeepSeek 官方 JSON/ZIP 格式和本机备份 ZIP 格式
 - **文件解析** — 支持上传 PDF / DOCX / MD / TXT / XLSX 作为对话上下文或存入知识库
 - **角色扮演** — 自定义系统提示词和角色配置（Kotlinx Serialization）
@@ -25,17 +25,17 @@
 
 ## 截图
 
-| 压缩上下文记忆 | 聊天界面 |
+| 聊天主界面（分支胶囊 & 多步入口） | 多步执行轨迹与版本直切 |
 |:---:|:---:|
-| ![聊天](screenshots/01_chat_main.jpg) | ![侧边栏](screenshots/02_sidebar.jpg) |
+| ![聊天主界面](screenshots/01_chat_main.png) | ![多步执行轨迹](screenshots/02_agent_steps.png) |
 
-| 角色设定 | 侧边栏 |
+| 多版本 A/B 并排对比 | 对话树可视化图谱（多分支） |
 |:---:|:---:|
-| ![推理](screenshots/04_reasoning.jpg) | ![导入](screenshots/03_import.jpg) |
+| ![多版本对比](screenshots/03_branch_compare.png) | ![对话树图谱](screenshots/04_conversation_tree.png) |
 
-| 更多功能 | 更多功能 |
+| 多中转站可搜索模型选择器 | 多服务商档案与联网搜索增强 |
 |:---:|:---:|
-| ![功能](screenshots/05_feature.jpg) | ![功能](screenshots/06_feature.jpg) |
+| ![模型选择器](screenshots/05_settings_models.png) | ![联网搜索增强](screenshots/06_settings_websearch.png) |
 
 ## 技术栈
 
@@ -125,6 +125,8 @@
 | `auto_compress` | `true` | 自动压缩开关（超过 90% 模型上下文上限触发） |
 | `agent_mode_enabled` | `false` | 聊天页「⚡ 多步」工作流开关 |
 | `agent_max_steps` | `6` | 多步工作流动态执行最大步数（2/4/6/8/10） |
+| `web_search_provider` | `auto` | 联网搜索源（`auto` / `tavily` / `bocha` / `serper`） |
+| `web_search_api_key` | — | 联网搜索 API 密钥（可选，Keystore AES-256-GCM 加密存储） |
 
 ## 项目结构
 
