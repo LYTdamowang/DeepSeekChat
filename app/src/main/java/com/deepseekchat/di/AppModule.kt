@@ -3,6 +3,7 @@ package com.deepseekchat.di
 import android.content.Context
 import androidx.room.Room
 import com.deepseekchat.data.local.AppDatabase
+import com.deepseekchat.data.local.dao.AgentStepDao
 import com.deepseekchat.data.local.dao.ConversationDao
 import com.deepseekchat.data.local.dao.KnowledgeDao
 import com.deepseekchat.data.local.dao.MemoryDao
@@ -31,7 +32,8 @@ object AppModule {
         )
             .addMigrations(
                 AppDatabase.MIGRATION_1_2,
-                AppDatabase.MIGRATION_2_3
+                AppDatabase.MIGRATION_2_3,
+                AppDatabase.MIGRATION_3_4
             )
             .setTransactionExecutor(java.util.concurrent.Executors.newSingleThreadExecutor())
             .setQueryExecutor(java.util.concurrent.Executors.newSingleThreadExecutor())
@@ -49,6 +51,9 @@ object AppModule {
 
     @Provides
     fun provideMemoryDao(db: AppDatabase): MemoryDao = db.memoryDao()
+
+    @Provides
+    fun provideAgentStepDao(db: AppDatabase): AgentStepDao = db.agentStepDao()
 
     @Provides
     @Singleton

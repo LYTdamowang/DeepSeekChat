@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.deepseekchat.data.remote.DeepSeekApi
 import com.deepseekchat.util.ApiProviderProfile
 import com.deepseekchat.util.SettingsManager
+import com.deepseekchat.util.agent.AgentToolContext
+import com.deepseekchat.util.agent.WebSearchConfig
+import com.deepseekchat.util.agent.WebSearchTool
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,7 +39,10 @@ data class SettingsState(
     val ragStrictMode: Boolean = false,
     val agentMaxSteps: Int = SettingsManager.DEFAULT_AGENT_MAX_STEPS,
     val webSearchProvider: String = SettingsManager.SEARCH_PROVIDER_AUTO,
-    val webSearchApiKey: String = ""
+    val webSearchApiKey: String = "",
+    val isTestingWebSearch: Boolean = false,
+    val webSearchTestMessage: String? = null,
+    val webSearchTestSuccess: Boolean = false
 )
 
 @HiltViewModel
@@ -277,7 +283,9 @@ class SettingsViewModel @Inject constructor(
         settingsManager.setWebSearchProvider(provider)
         _state.update {
             it.copy(
-                webSearchProvider = settingsManager.getWebSearchProvider()
+                webSearchProvider = settingsManager.getWebSearchProvider(),
+                webSearchTestMessage = null,
+                webSearchTestSuccess = false
             )
         }
     }
@@ -286,8 +294,57 @@ class SettingsViewModel @Inject constructor(
         settingsManager.setWebSearchApiKey(key)
         _state.update {
             it.copy(
-                webSearchApiKey = key
+                webSearchApiKey = key,
+                webSearchTestMessage = null,
+                webSearchTestSuccess = false
             )
+        }
+    }
+
+    fun testWebSearch() {
+        if (_state.value.isTestingWebSearch) return
+        _state.update {
+            it.copy(
+                isTestingWebSearch = true,
+                webSearchTestMessage = "正在测试联网搜索...",
+                webSearchTestSuccess = false
+            )
+        }
+        viewModelScope.launch {
+            val tool = WebSearchTool(
+                configProvider = {
+                    WebSearchConfig(
+                        provider = settingsManager.getWebSearchProvider(),
+                        apiKey = settingsManager.getWebSearchApiKey().orEmpty()
+                    )
+                }
+            )
+            val result = runCatching {
+                tool.execute(
+                    argsJson = """{"query":"DeepSeek"}""",
+                    context = AgentToolContext(
+                        conversationId = "settings_test",
+                        selectedKbIds = emptyList(),
+                        isCharacterConversation = false
+                    )
+                )
+            }.getOrElse { err ->
+                _state.update {
+                    it.copy(
+                        isTestingWebSearch = false,
+                        webSearchTestMessage = "测试异常：${err.message ?: "未知错误"}",
+                        webSearchTestSuccess = false
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    isTestingWebSearch = false,
+                    webSearchTestMessage = if (!result.isError) result.summaryTitle else result.outputText,
+                    webSearchTestSuccess = !result.isError
+                )
+            }
         }
     }
 

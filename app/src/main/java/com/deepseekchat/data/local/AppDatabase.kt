@@ -4,10 +4,12 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.deepseekchat.data.local.dao.AgentStepDao
 import com.deepseekchat.data.local.dao.ConversationDao
 import com.deepseekchat.data.local.dao.KnowledgeDao
 import com.deepseekchat.data.local.dao.MemoryDao
 import com.deepseekchat.data.local.dao.MessageDao
+import com.deepseekchat.data.local.entity.AgentStepEntity
 import com.deepseekchat.data.local.entity.ConversationEntity
 import com.deepseekchat.data.local.entity.KbChunkEntity
 import com.deepseekchat.data.local.entity.KbChunkFtsEntity
@@ -33,9 +35,10 @@ import com.deepseekchat.data.local.entity.NodeArtifactEntity
         KbChunkFtsEntity::class,
         MemoryCardEntity::class,
         MessageSearchEntity::class,
-        MessageSearchFtsEntity::class
+        MessageSearchFtsEntity::class,
+        AgentStepEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -43,6 +46,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun knowledgeDao(): KnowledgeDao
     abstract fun memoryDao(): MemoryDao
+    abstract fun agentStepDao(): AgentStepDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -156,6 +160,39 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_message_search_fts_AFTER_INSERT AFTER INSERT ON `message_search_entries` BEGIN INSERT INTO `message_search_fts`(`docid`, `tokenizedText`) VALUES (NEW.`rowid`, NEW.`tokenizedText`); END"
                 )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `agent_steps` (
+                        `id` TEXT NOT NULL,
+                        `messageId` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `parentStepId` TEXT,
+                        `branchIndex` INTEGER NOT NULL,
+                        `stepIndex` INTEGER NOT NULL,
+                        `stepType` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `toolName` TEXT,
+                        `model` TEXT NOT NULL,
+                        `inputSummary` TEXT NOT NULL,
+                        `outputText` TEXT NOT NULL,
+                        `structuredItemsJson` TEXT,
+                        `status` TEXT NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`messageId`) REFERENCES `message_nodes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_steps_messageId` ON `agent_steps` (`messageId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_steps_parentStepId` ON `agent_steps` (`parentStepId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_steps_conversationId` ON `agent_steps` (`conversationId`)")
             }
         }
     }

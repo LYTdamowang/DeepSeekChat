@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
@@ -83,11 +85,13 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deepseekchat.data.local.entity.MessageEntity
+import com.deepseekchat.ui.components.AgentStepInspectorSheet
 import com.deepseekchat.ui.components.ChatInputBar
 import com.deepseekchat.ui.components.ImportedWebSearchSection
 import com.deepseekchat.ui.components.MessageBubble
 import com.deepseekchat.ui.components.RagCitationSection
 import com.deepseekchat.ui.components.ReasoningSection
+import com.deepseekchat.util.agent.AgentStepTreeHelper
 import com.deepseekchat.ui.components.StreamingCursor
 import com.deepseekchat.ui.components.ThinkingIndicator
 import com.deepseekchat.ui.components.TokenUsageBar
@@ -156,12 +160,20 @@ private data class BottomFollowSignal(
             !isListScrollInProgress
 }
 
+data class PendingBranchEdit(
+    val targetMessageId: String,
+    val newContent: String,
+    val requestKey: Int
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     conversationId: String,
     targetMessageId: String? = null,
     scrollRequestKey: Int = 0,
+    pendingBranchEdit: PendingBranchEdit? = null,
+    onBranchEditConsumed: (Int) -> Unit = {},
     onOpenSidebar: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTree: () -> Unit = {},
@@ -268,7 +280,6 @@ fun ChatScreen(
     val persistedMessageIds = remember(state.messages) { state.messages.map { it.id }.toSet() }
     val latestDisplayMessages by rememberUpdatedState(displayMessages)
     var editingMessage by remember { mutableStateOf<Pair<com.deepseekchat.data.local.entity.MessageEntity, String>?>(null) }
-    var modelRegenerateTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var memoryDialogInitialText by remember { mutableStateOf<String?>(null) }
     var showKbPickerDialog by remember { mutableStateOf(false) }
     var showSaveAttachToKbDialog by remember { mutableStateOf(false) }
@@ -307,6 +318,13 @@ fun ChatScreen(
 
     LaunchedEffect(conversationId, targetMessageId, scrollRequestKey) {
         viewModel.loadConversation(conversationId, targetMessageId)
+    }
+
+    LaunchedEffect(conversationId, pendingBranchEdit?.requestKey) {
+        val req = pendingBranchEdit ?: return@LaunchedEffect
+        onBranchEditConsumed(req.requestKey)
+        enterFollowBottom()
+        viewModel.editAndResend(req.targetMessageId, req.newContent, explicitConversationId = conversationId)
     }
 
     LaunchedEffect(state.toastMessage) {
@@ -516,28 +534,37 @@ fun ChatScreen(
         }
     }
 
-    // Edit dialog
+    // Edit dialog — edits a user message to create a new conversation branch
     if (editingMessage != null) {
         val (msg, displayContent) = editingMessage!!
         var editText by remember(msg.id) { mutableStateOf(displayContent) }
         AlertDialog(
             onDismissRequest = { editingMessage = null },
-            title = { Text("编辑消息") },
+            title = { Text("编辑消息并创建新分支") },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "修改或补充内容后发送，将保留原消息与原回复，在此处新建分支并生成新回复。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     OutlinedTextField(
                         value = editText,
                         onValueChange = { editText = it },
                         modifier = Modifier.fillMaxWidth(),
-                        minLines = 2
+                        minLines = 3
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    viewModel.editAndResend(msg.id, editText)
-                    editingMessage = null
-                }) { Text("保存并重发") }
+                TextButton(
+                    enabled = editText.isNotBlank(),
+                    onClick = {
+                        enterFollowBottom()
+                        viewModel.editAndResend(msg.id, editText)
+                        editingMessage = null
+                    }
+                ) { Text("创建分支并发送") }
             },
             dismissButton = {
                 TextButton(onClick = { editingMessage = null }) { Text("取消") }
@@ -578,64 +605,24 @@ fun ChatScreen(
         )
     }
 
-    val settingsState = hiltViewModel<SettingsViewModel>().state.collectAsStateWithLifecycle()
+    val settingsViewModel: SettingsViewModel = hiltViewModel()
+    val settingsState = settingsViewModel.state.collectAsStateWithLifecycle()
 
-    if (modelRegenerateTarget != null) {
-        val target = modelRegenerateTarget!!
-        val modelOptions = listOf(
-            SettingsManager.MODEL_FLASH to "V4.1 Flash (快速)",
-            SettingsManager.MODEL_PRO to "V4 Pro (增强)"
-        )
-        AlertDialog(
-            onDismissRequest = { modelRegenerateTarget = null },
-            title = { Text("选择模型重答") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "将为该问题生成一个新分支回复，原回复保留可随时切换。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    modelOptions.forEach { (modelId, label) ->
-                        val isCurrent = settingsState.value.selectedModel == modelId
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    modelRegenerateTarget = null
-                                    enterFollowBottom()
-                                    viewModel.regenerateAssistantMessage(target.id, modelOverride = modelId)
-                                },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                if (isCurrent) {
-                                    Text(
-                                        "当前",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+    state.inspectingAgentMessageId?.let { inspectingId ->
+        val inspectedSteps = state.agentStepsByMessage[inspectingId].orEmpty()
+        AgentStepInspectorSheet(
+            steps = inspectedSteps,
+            availableModels = viewModel.getConnectedModelsForRerun(),
+            currentDefaultModel = viewModel.getCurrentDefaultModel(),
+            currentProviderId = viewModel.getActiveProviderId(),
+            isRerunning = state.isRerunningAgentStep,
+            rerunStatusText = state.agentStatusText,
+            onDismiss = { viewModel.closeAgentInspector() },
+            onSwitchBranch = { targetStepId ->
+                viewModel.switchAgentStepBranch(inspectingId, targetStepId)
             },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { modelRegenerateTarget = null }) { Text("取消") }
+            onRerun = { req ->
+                viewModel.rerunAgentStep(inspectingId, req)
             }
         )
     }
@@ -688,6 +675,30 @@ fun ChatScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    settingsViewModel.updateRagStrictMode(!settingsState.value.ragStrictMode)
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = settingsState.value.ragStrictMode,
+                                onCheckedChange = { settingsViewModel.updateRagStrictMode(it) }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("仅基于知识库回答（严格模式）", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    "未命中高相关片段时直接拒答，避免脑补",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
@@ -891,13 +902,6 @@ fun ChatScreen(
 
                     val editHistory = ChatViewModel.parseEditHistory(message.editHistory)
                     val verIdx = message.branchIndex
-                    val canRegenerateAi = message.role == "assistant" &&
-                        !message.isArchived &&
-                        !state.isStreaming &&
-                        !isStreamingMessage &&
-                        !message.content.trimStart().let {
-                            it.startsWith("对话摘要：") || it.startsWith("对话摘要:")
-                        }
                     MessageBubble(
                         role = message.role,
                         content = displayContent,
@@ -916,15 +920,15 @@ fun ChatScreen(
                         onCopyFull = {
                             clipboardManager.setText(AnnotatedString(displayContent))
                         },
-                        onEditRequest = if (message.role == "user" && !message.isArchived) {{
-                            editingMessage = Pair(message, message.content)
-                        }} else null,
-                        onRegenerate = if (canRegenerateAi) {{
-                            enterFollowBottom()
-                            viewModel.regenerateAssistantMessage(message.id)
-                        }} else null,
-                        onRegenerateWithModel = if (canRegenerateAi) {{
-                            modelRegenerateTarget = message
+                        onEditRequest = if (message.role == "user" && !message.isArchived && !state.isStreaming) {{
+                            if (message.storageType == "file") {
+                                composeScope.launch {
+                                    val fullText = viewModel.loadMessageFullContent(message.id) ?: message.content
+                                    editingMessage = Pair(message, fullText)
+                                }
+                            } else {
+                                editingMessage = Pair(message, message.content)
+                            }
                         }} else null,
                         onOpenTree = onOpenTree,
                         onSaveToMemory = if (!message.isArchived && !isStreamingMessage && displayContent.isNotBlank()) {{
@@ -938,6 +942,50 @@ fun ChatScreen(
                         state.ragCitationsByMessage[message.id].orEmpty()
                     } else {
                         emptyList()
+                    }
+                    val agentSteps = if (message.role == "assistant") {
+                        state.agentStepsByMessage[message.id].orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    if (agentSteps.isNotEmpty()) {
+                        val agentSummary = AgentStepTreeHelper.summarize(agentSteps)
+                        val labelText = buildString {
+                            append("执行轨迹 · ${agentSummary.activeStepCount}步")
+                            if (agentSummary.branchVersionCount > 1) {
+                                append(" · ${agentSummary.branchVersionCount}版本")
+                            }
+                        }
+                        Surface(
+                            onClick = { viewModel.openAgentInspector(message.id) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier.padding(start = 12.dp, bottom = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = labelText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = "查看/回溯 ›",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                     }
                     if (ragCitations.isNotEmpty()) {
                         RagCitationSection(
@@ -1004,14 +1052,50 @@ fun ChatScreen(
                 )
             }
 
-            // Reasoning effort & Knowledge Base pills
+            if (state.isStreaming && (state.liveAgentSteps.isNotEmpty() || !state.agentStatusText.isNullOrBlank())) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        state.liveAgentSteps.takeLast(3).forEach { step ->
+                            Text(
+                                text = "✓ Step ${step.stepIndex} · ${step.title}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1
+                            )
+                        }
+                        if (!state.agentStatusText.isNullOrBlank()) {
+                            Text(
+                                text = "⚡ ${state.agentStatusText}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Reasoning effort, Knowledge Base & Multi-step pills (uniform 34dp height, centered vertically)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(start = 12.dp, end = 12.dp, top = 4.dp),
-                horizontalArrangement = Arrangement.Start
+                    .padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 2.dp),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                val pillHeight = 34.dp
+                val pillShape = RoundedCornerShape(20.dp)
                 val efforts = listOf(
                     "high" to "深度思考",
                     "max" to "超级思考"
@@ -1019,9 +1103,10 @@ fun ChatScreen(
                 efforts.forEach { (key, label) ->
                     val selected = state.reasoningEffort == key
                     Surface(
-                        onClick = { viewModel.setReasoningEffort(if (selected) "off" else key) },
-                        modifier = Modifier.padding(end = 8.dp),
-                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .height(pillHeight),
+                        shape = pillShape,
                         color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                         border = if (selected)
@@ -1030,7 +1115,11 @@ fun ChatScreen(
                             BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clip(pillShape)
+                                .clickable { viewModel.setReasoningEffort(if (selected) "off" else key) }
+                                .padding(horizontal = 9.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1040,15 +1129,15 @@ fun ChatScreen(
                                 color = if (selected) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(
                                 label,
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelSmall,
                                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                                         else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             if (selected) {
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(3.dp))
                                 Text(
                                     "✓",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1059,18 +1148,13 @@ fun ChatScreen(
                     }
                 }
 
-                // Knowledge Base RAG pill + quick picker
+                // Knowledge Base RAG pill + compact picker arrow
                 val ragActive = state.ragEnabled && state.selectedKbIds.isNotEmpty()
                 Surface(
-                    onClick = {
-                        if (state.availableKnowledgeBases.isEmpty()) {
-                            showKbPickerDialog = true
-                        } else {
-                            viewModel.toggleRagEnabled()
-                        }
-                    },
-                    modifier = Modifier.padding(end = 6.dp),
-                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .height(pillHeight),
+                    shape = pillShape,
                     color = if (ragActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
                     else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                     border = if (ragActive)
@@ -1079,32 +1163,92 @@ fun ChatScreen(
                         BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clip(pillShape),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable {
+                                    if (state.availableKnowledgeBases.isEmpty()) {
+                                        showKbPickerDialog = true
+                                    } else {
+                                        viewModel.toggleRagEnabled()
+                                    }
+                                }
+                                .padding(start = 9.dp, end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.MenuBook,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = if (ragActive) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            val kbLabel = if (ragActive) "知识库(${state.selectedKbIds.size})" else "知识库"
+                            Text(
+                                kbLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ragActive) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable { showKbPickerDialog = true }
+                                .padding(start = 2.dp, end = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.KeyboardArrowDown,
+                                contentDescription = "选择知识库",
+                                modifier = Modifier.size(15.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // Multi-step Time-Travel Agent Workflow pill
+                val agentActive = state.agentModeEnabled
+                Surface(
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .height(pillHeight),
+                    shape = pillShape,
+                    color = if (agentActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
+                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    border = if (agentActive)
+                        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                    else
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clip(pillShape)
+                            .clickable { viewModel.toggleAgentMode() }
+                            .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Filled.MenuBook,
+                            Icons.Default.Bolt,
                             contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = if (ragActive) MaterialTheme.colorScheme.primary
+                            modifier = Modifier.size(13.dp),
+                            tint = if (agentActive) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
                         )
-                        Spacer(Modifier.width(5.dp))
-                        val kbLabel = if (ragActive) "知识库(${state.selectedKbIds.size})" else "知识库"
+                        Spacer(Modifier.width(3.dp))
                         Text(
-                            kbLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (ragActive) MaterialTheme.colorScheme.onPrimaryContainer
+                            if (agentActive) "多步 ✓" else "多步",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (agentActive) MaterialTheme.colorScheme.onPrimaryContainer
                             else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            Icons.Default.KeyboardArrowDown,
-                            contentDescription = "选择知识库",
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { showKbPickerDialog = true },
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }

@@ -506,6 +506,89 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(16.dp))
 
+            // Optional Web Search API Enhancement
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("联网搜索增强（多步工具 · 可选）", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "免配置内置搜索可直接使用（Bing 网页 / RSS / 兜底）；填写免费 Tavily（月1000次）、博查或 Serper API Key 后，国内网络搜索更快更稳定。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    DropdownSetting(
+                        label = "搜索源",
+                        currentValue = state.webSearchProvider,
+                        options = listOf(
+                            SettingsManager.SEARCH_PROVIDER_AUTO to "免配置内置搜索（Bing / 兜底）",
+                            SettingsManager.SEARCH_PROVIDER_TAVILY to "Tavily（推荐 · 免费1000次/月）",
+                            SettingsManager.SEARCH_PROVIDER_BOCHA to "博查 Bocha（国内直连）",
+                            SettingsManager.SEARCH_PROVIDER_SERPER to "Serper（Google 搜索）"
+                        ),
+                        onSelect = { viewModel.updateWebSearchProvider(it) }
+                    )
+                    if (state.webSearchProvider != SettingsManager.SEARCH_PROVIDER_AUTO) {
+                        Spacer(Modifier.height(8.dp))
+                        val keyPlaceholder = when (state.webSearchProvider) {
+                            SettingsManager.SEARCH_PROVIDER_TAVILY -> "tvly-..."
+                            SettingsManager.SEARCH_PROVIDER_BOCHA -> "sk-..."
+                            else -> "Serper API Key"
+                        }
+                        OutlinedTextField(
+                            value = state.webSearchApiKey,
+                            onValueChange = { viewModel.updateWebSearchApiKey(it) },
+                            label = { Text("搜索 API 密钥（Keystore 加密）") },
+                            placeholder = { Text(keyPlaceholder) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            enabled = !state.isTestingWebSearch,
+                            onClick = { viewModel.testWebSearch() }
+                        ) {
+                            if (state.isTestingWebSearch) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(if (state.isTestingWebSearch) "测试中..." else "测试联网搜索")
+                        }
+                    }
+                    state.webSearchTestMessage?.let { msg ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.webSearchTestSuccess) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
             // Optional SiliconFlow Embedding
             Card(
                 modifier = Modifier.fillMaxWidth(),

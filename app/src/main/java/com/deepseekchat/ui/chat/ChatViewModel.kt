@@ -3,9 +3,11 @@ package com.deepseekchat.ui.chat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.deepseekchat.data.local.dao.KnowledgeBaseSummaryRow
+import com.deepseekchat.data.local.entity.AgentStepEntity
 import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.remote.MessageDto
 import com.deepseekchat.data.remote.StreamEvent
+import com.deepseekchat.data.repository.AgentWorkflowRepository
 import com.deepseekchat.data.repository.AutoCompressStatus
 import com.deepseekchat.data.repository.ChatRepository
 import com.deepseekchat.data.repository.KnowledgeRepository
@@ -13,6 +15,8 @@ import com.deepseekchat.data.repository.MemoryRepository
 import com.deepseekchat.data.repository.MessageArtifact
 import com.deepseekchat.data.repository.RagCitationItem
 import com.deepseekchat.data.repository.SessionRepository
+import com.deepseekchat.ui.components.AgentRerunRequest
+import com.deepseekchat.util.ConnectedModelOption
 import com.deepseekchat.util.ContextCompressor
 import com.deepseekchat.util.ReasoningStorage
 import com.deepseekchat.util.SettingsManager
@@ -61,7 +65,13 @@ data class ChatState(
     val expandedRagCitations: Set<String> = emptySet(),
     val isCharacterConversation: Boolean = false,
     val characterMemoryEnabled: Boolean = false,
-    val toastMessage: String? = null
+    val toastMessage: String? = null,
+    val agentModeEnabled: Boolean = false,
+    val agentStepsByMessage: Map<String, List<AgentStepEntity>> = emptyMap(),
+    val liveAgentSteps: List<AgentStepEntity> = emptyList(),
+    val agentStatusText: String? = null,
+    val inspectingAgentMessageId: String? = null,
+    val isRerunningAgentStep: Boolean = false
 )
 
 @HiltViewModel
@@ -70,6 +80,7 @@ class ChatViewModel @Inject constructor(
     private val sessionRepository: SessionRepository,
     private val knowledgeRepository: KnowledgeRepository,
     private val memoryRepository: MemoryRepository,
+    private val agentWorkflowRepository: AgentWorkflowRepository,
     private val settingsManager: SettingsManager,
     private val tokenCounter: TokenCounter,
     private val contextCompressor: ContextCompressor,
@@ -80,7 +91,8 @@ class ChatViewModel @Inject constructor(
         ChatState(
             reasoningEffort = settingsManager.getReasoningEffort() ?: "off",
             ragEnabled = settingsManager.isRagEnabled(),
-            selectedKbIds = settingsManager.getSelectedKbIds()
+            selectedKbIds = settingsManager.getSelectedKbIds(),
+            agentModeEnabled = settingsManager.isAgentModeEnabled()
         )
     )
     val state: StateFlow<ChatState> = _state.asStateFlow()
@@ -88,6 +100,7 @@ class ChatViewModel @Inject constructor(
     private var streamingJob: Job? = null
     private var timerJob: Job? = null
     private var messageCollectionJob: Job? = null
+    private var agentStepsJob: Job? = null
     private var tokenCountJob: Job? = null
     private var tokenCountGeneration: Int = 0
     private var compressionNoticeJob: Job? = null
@@ -128,6 +141,7 @@ class ChatViewModel @Inject constructor(
 
     fun loadConversation(conversationId: String, targetMessageId: String? = null) {
         messageCollectionJob?.cancel()
+        agentStepsJob?.cancel()
         tokenCountJob?.cancel()
         tokenCountGeneration++
         val prevId = _state.value.conversationId
@@ -148,8 +162,17 @@ class ChatViewModel @Inject constructor(
                 webSearchArtifactsByMessage = emptyMap(),
                 expandedWebSearchArtifacts = emptySet(),
                 isContextLoading = true,
-                loadingContentIds = emptySet()
+                loadingContentIds = emptySet(),
+                agentStepsByMessage = emptyMap(),
+                inspectingAgentMessageId = null
             )
+        }
+        agentStepsJob = viewModelScope.launch {
+            agentWorkflowRepository.observeConversationSteps(conversationId).collect { steps ->
+                if (_state.value.conversationId == conversationId) {
+                    _state.update { it.copy(agentStepsByMessage = steps.groupBy { s -> s.messageId }) }
+                }
+            }
         }
         messageCollectionJob = viewModelScope.launch {
             try {
@@ -357,6 +380,100 @@ class ChatViewModel @Inject constructor(
         _state.update { it.copy(ragEnabled = next, selectedKbIds = selected) }
     }
 
+    fun toggleAgentMode() {
+        val next = !_state.value.agentModeEnabled
+        settingsManager.setAgentModeEnabled(next)
+        _state.update {
+            it.copy(
+                agentModeEnabled = next,
+                toastMessage = if (next) "已开启多步工作流模式（动态 1..${settingsManager.getAgentMaxSteps()} 步）" else "已切回普通极速对话"
+            )
+        }
+    }
+
+    fun openAgentInspector(messageId: String) {
+        _state.update { it.copy(inspectingAgentMessageId = messageId) }
+    }
+
+    fun closeAgentInspector() {
+        if (!_state.value.isRerunningAgentStep) {
+            _state.update { it.copy(inspectingAgentMessageId = null, agentStatusText = null) }
+        }
+    }
+
+    fun getAvailableModelsForRerun(): List<Pair<String, String>> =
+        settingsManager.getAvailableModelOptions()
+
+    fun getConnectedModelsForRerun(): List<ConnectedModelOption> =
+        settingsManager.getAllConnectedModelOptions()
+
+    fun getActiveProviderId(): String = settingsManager.getActiveProviderId()
+
+    fun getCurrentDefaultModel(): String = settingsManager.getModel()
+
+    fun switchAgentStepBranch(messageId: String, targetStepId: String) {
+        val cid = _state.value.conversationId ?: return
+        viewModelScope.launch {
+            agentWorkflowRepository.switchActiveStepBranch(cid, messageId, targetStepId)
+                .onSuccess {
+                    _state.update { it.copy(toastMessage = "已切换到选中的步骤分支") }
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(error = "切换分支失败：${err.message}") }
+                }
+        }
+    }
+
+    fun rerunAgentStep(messageId: String, request: AgentRerunRequest) {
+        val cid = _state.value.conversationId ?: return
+        if (_state.value.isRerunningAgentStep) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isRerunningAgentStep = true,
+                    agentStatusText = "正在准备从检查点回溯执行..."
+                )
+            }
+            val result = agentWorkflowRepository.rerunFromStep(
+                conversationId = cid,
+                messageId = messageId,
+                targetStepId = request.targetStepId,
+                modelOverride = request.modelOverride,
+                providerIdOverride = request.providerIdOverride,
+                correctionNote = request.correctionNote,
+                editedOutput = request.editedOutput,
+                updatedItems = request.updatedItems,
+                resumeAfterTargetStep = request.resumeAfterTargetStep,
+                selectedKbIds = _state.value.selectedKbIds.toList(),
+                onProgress = { progress ->
+                    _state.update {
+                        it.copy(
+                            agentStatusText = progress.runningLabel
+                                ?: "已完成 ${progress.completedSteps.size} 步，正在保存新分支..."
+                        )
+                    }
+                }
+            )
+            result.onSuccess {
+                _state.update {
+                    it.copy(
+                        isRerunningAgentStep = false,
+                        agentStatusText = null,
+                        toastMessage = "已完成新分支执行并更新回答"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isRerunningAgentStep = false,
+                        agentStatusText = null,
+                        error = "回溯重跑失败：${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
     fun toggleKbSelection(kbId: String) {
         val next = _state.value.selectedKbIds.toMutableSet()
         if (!next.add(kbId)) next.remove(kbId)
@@ -406,9 +523,21 @@ class ChatViewModel @Inject constructor(
 
     fun stopStreaming() {
         chatRepository.cancelStreaming()
+        agentWorkflowRepository.cancelCurrentRun()
         timerJob?.cancel()
         streamingJob?.cancel()
         compressionNoticeJob?.cancel()
+        if (_state.value.agentModeEnabled && _state.value.liveAgentSteps.isNotEmpty()) {
+            _state.update {
+                it.copy(
+                    isStreaming = false,
+                    isCompressing = false,
+                    agentStatusText = null,
+                    liveAgentSteps = emptyList()
+                )
+            }
+            return
+        }
         val partial = _state.value.streamingContent
         val cid = _state.value.conversationId
         val assistantMessageId = _state.value.streamingMessageId ?: UUID.randomUUID().toString()
@@ -523,8 +652,13 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun editAndResend(messageId: String, newContent: String) {
-        val conversationId = _state.value.conversationId ?: return
+    suspend fun loadMessageFullContent(messageId: String): String? {
+        val conversationId = _state.value.conversationId ?: return null
+        return sessionRepository.loadFullContent(conversationId, messageId)
+    }
+
+    fun editAndResend(messageId: String, newContent: String, explicitConversationId: String? = null) {
+        val conversationId = explicitConversationId ?: _state.value.conversationId ?: return
         if (newContent.isBlank()) return
         cancelStreamingState()
         viewModelScope.launch {
@@ -647,9 +781,36 @@ class ChatViewModel @Inject constructor(
             }
             var keepStreamingPreviewUntilSaved = false
             val useRag = _state.value.ragEnabled
+            val useAgent = _state.value.agentModeEnabled && !useBranchParent
             val kbIds = _state.value.selectedKbIds.toList()
             try {
                 val result = when {
+                    useAgent -> {
+                        _state.update { it.copy(liveAgentSteps = emptyList(), agentStatusText = "正在启动多步工作流...") }
+                        agentWorkflowRepository.runMultiStepTurn(
+                            conversationId = conversationId,
+                            userMessage = content,
+                            assistantMessageId = assistantMessageId,
+                            skipSaveUser = skipUserSave,
+                            selectedKbIds = kbIds,
+                            attachmentFileName = attachFile,
+                            attachmentContent = attachContent,
+                            onProgress = { progress ->
+                                _state.update {
+                                    it.copy(
+                                        liveAgentSteps = progress.completedSteps,
+                                        agentStatusText = progress.runningLabel,
+                                        streamingContent = if (progress.streamingFinalText.isNotEmpty()) {
+                                            progress.streamingFinalText
+                                        } else {
+                                            it.streamingContent
+                                        }
+                                    )
+                                }
+                            },
+                            onNotice = { msg -> _state.update { it.copy(toastMessage = msg) } }
+                        )
+                    }
                     useBranchParent -> chatRepository.regenerateAssistantMessage(
                         conversationId = conversationId,
                         parentNodeId = branchParentId,
@@ -710,7 +871,9 @@ class ChatViewModel @Inject constructor(
                             streamingReasoning = "",
                             isCompressing = false,
                             regeneratingTargetId = null,
-                            ragStatusText = null
+                            ragStatusText = null,
+                            liveAgentSteps = emptyList(),
+                            agentStatusText = null
                         )
                     }
                 }
