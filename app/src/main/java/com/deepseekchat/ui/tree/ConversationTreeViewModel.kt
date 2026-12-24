@@ -2,7 +2,13 @@ package com.deepseekchat.ui.tree
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.deepseekchat.data.local.entity.AgentStepEntity
+import com.deepseekchat.data.repository.AgentWorkflowRepository
 import com.deepseekchat.data.repository.SessionRepository
+import com.deepseekchat.ui.components.AgentRerunRequest
+import com.deepseekchat.util.ConnectedModelOption
+import com.deepseekchat.util.SettingsManager
+import com.deepseekchat.util.agent.AgentStepTreeHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -10,6 +16,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -23,13 +30,30 @@ data class CompareNodeDetail(
     val timestamp: Long,
     val isActive: Boolean,
     val versionLabel: String,
-    val model: String? = null
+    val model: String? = null,
+    val replyContent: String? = null,
+    val replyModel: String? = null
+)
+
+data class TreeEditBranchState(
+    val targetUserNodeId: String,
+    val initialContent: String,
+    val isLoading: Boolean = false
+)
+
+data class CompareCandidateInfo(
+    val id: String,
+    val label: String,
+    val model: String?,
+    val preview: String,
+    val isActive: Boolean
 )
 
 data class BranchCompareState(
     val left: CompareNodeDetail,
     val right: CompareNodeDetail,
     val candidateIds: List<String> = emptyList(),
+    val candidates: List<CompareCandidateInfo> = emptyList(),
     val isLoading: Boolean = false
 )
 
@@ -41,12 +65,19 @@ data class ConversationTreeUiState(
     val isLoading: Boolean = true,
     val isWorking: Boolean = false,
     val notice: String? = null,
-    val compareState: BranchCompareState? = null
+    val compareState: BranchCompareState? = null,
+    val editBranchState: TreeEditBranchState? = null,
+    val agentStepsByMessage: Map<String, List<AgentStepEntity>> = emptyMap(),
+    val inspectingAgentMessageId: String? = null,
+    val isRerunningAgentStep: Boolean = false,
+    val agentRerunStatus: String? = null
 )
 
 @HiltViewModel
 class ConversationTreeViewModel @Inject constructor(
-    private val sessionRepository: SessionRepository
+    private val sessionRepository: SessionRepository,
+    private val agentWorkflowRepository: AgentWorkflowRepository,
+    private val settingsManager: SettingsManager
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(ConversationTreeUiState())
@@ -70,9 +101,16 @@ class ConversationTreeViewModel @Inject constructor(
             val conv = sessionRepository.getConversation(conversationId)
             _state.update { it.copy(conversationTitle = conv?.title ?: "对话树图谱") }
 
-            sessionRepository.observeReachableRows(conversationId).collect { rows ->
+            combine(
+                sessionRepository.observeReachableRows(conversationId),
+                agentWorkflowRepository.observeConversationSteps(conversationId)
+            ) { rows, steps ->
+                rows to steps.groupBy { it.messageId }
+            }.collect { (rows, stepsByMessage) ->
                 val activeIds = sessionRepository.getActivePathNodeIds(conversationId)
                 val inputs = rows.map { row ->
+                    val msgSteps = stepsByMessage[row.id].orEmpty()
+                    val summary = AgentStepTreeHelper.summarize(msgSteps)
                     TreeNodeInput(
                         id = row.id,
                         parentId = row.parentId,
@@ -82,7 +120,9 @@ class ConversationTreeViewModel @Inject constructor(
                         isHidden = row.isHidden,
                         isArchived = row.isArchived,
                         branchIndex = row.branchIndex,
-                        model = row.model
+                        model = row.model,
+                        agentStepCount = summary.activeStepCount,
+                        agentBranchCount = summary.branchVersionCount.coerceAtLeast(1)
                     )
                 }
                 val graph = ConversationTreeBuilder.build(inputs, activeIds)
@@ -93,6 +133,7 @@ class ConversationTreeViewModel @Inject constructor(
                         ?: graph.nodes.lastOrNull()?.id
                     current.copy(
                         graph = graph,
+                        agentStepsByMessage = stepsByMessage,
                         selectedNodeId = nextSelected,
                         isLoading = false
                     )
@@ -105,18 +146,47 @@ class ConversationTreeViewModel @Inject constructor(
         _state.update { it.copy(selectedNodeId = nodeId) }
     }
 
-    fun activateNode(nodeId: String, onActivated: () -> Unit) {
+    fun activateNode(
+        nodeId: String,
+        stayInTree: Boolean = true,
+        onActivated: () -> Unit = {}
+    ) {
         val conversationId = _state.value.conversationId ?: return
         viewModelScope.launch {
             _state.update { it.copy(isWorking = true) }
             val ok = sessionRepository.activatePathToMessage(conversationId, nodeId)
-            _state.update {
-                it.copy(
-                    isWorking = false,
-                    notice = if (ok) null else "无法切换到该节点，可能已被归档或删除"
-                )
+            if (ok) {
+                val activeIds = sessionRepository.getActivePathNodeIds(conversationId)
+                _state.update { current ->
+                    val inputs = current.graph.nodes.map { layout ->
+                        TreeNodeInput(
+                            id = layout.id,
+                            parentId = layout.parentId,
+                            role = layout.role,
+                            preview = layout.preview,
+                            timestamp = layout.timestamp,
+                            branchIndex = layout.siblingIds.indexOf(layout.id).coerceAtLeast(0),
+                            model = layout.model,
+                            agentStepCount = layout.agentStepCount,
+                            agentBranchCount = layout.agentBranchCount
+                        )
+                    }
+                    current.copy(
+                        graph = ConversationTreeBuilder.build(inputs, activeIds),
+                        selectedNodeId = nodeId,
+                        isWorking = false,
+                        notice = if (stayInTree) "已切换到该分支" else null
+                    )
+                }
+                if (!stayInTree) onActivated()
+            } else {
+                _state.update {
+                    it.copy(
+                        isWorking = false,
+                        notice = "无法切换到该节点，可能已被归档或删除"
+                    )
+                }
             }
-            if (ok) onActivated()
         }
     }
 
@@ -151,7 +221,8 @@ class ConversationTreeViewModel @Inject constructor(
             _state.update { it.copy(notice = "该节点目前只有 1 个版本，暂无可对比分支") }
             return
         }
-        val otherId = siblings.firstOrNull { it != nodeId } ?: return
+        val idx = siblings.indexOf(nodeId).coerceAtLeast(0)
+        val otherId = if (idx > 0) siblings[idx - 1] else siblings[idx + 1]
         openCompare(leftId = nodeId, rightId = otherId, candidateIds = siblings)
     }
 
@@ -165,6 +236,16 @@ class ConversationTreeViewModel @Inject constructor(
         val leftLayout = graph.nodes.firstOrNull { it.id == leftId } ?: return
         val rightLayout = graph.nodes.firstOrNull { it.id == rightId } ?: return
         val candidates = if (candidateIds.isNotEmpty()) candidateIds else leftLayout.siblingIds
+        val candidateInfos = candidates.mapIndexed { i, cid ->
+            val l = graph.nodes.firstOrNull { it.id == cid }
+            CompareCandidateInfo(
+                id = cid,
+                label = "分支 ${i + 1}/${candidates.size}",
+                model = l?.model,
+                preview = l?.preview?.replace('\n', ' ')?.take(20).orEmpty(),
+                isActive = l?.isActive == true
+            )
+        }
 
         viewModelScope.launch {
             _state.update {
@@ -173,6 +254,7 @@ class ConversationTreeViewModel @Inject constructor(
                         left = leftLayout.toPlaceholderDetail(),
                         right = rightLayout.toPlaceholderDetail(),
                         candidateIds = candidates,
+                        candidates = candidateInfos,
                         isLoading = true
                     )
                 )
@@ -188,6 +270,7 @@ class ConversationTreeViewModel @Inject constructor(
                         left = leftDetail,
                         right = rightDetail,
                         candidateIds = candidates,
+                        candidates = candidateInfos,
                         isLoading = false
                     )
                 )
@@ -199,8 +282,131 @@ class ConversationTreeViewModel @Inject constructor(
         _state.update { it.copy(compareState = null) }
     }
 
+    fun openEditBranch(nodeId: String) {
+        val conversationId = _state.value.conversationId ?: return
+        val nodes = _state.value.graph.nodes
+        val clicked = nodes.firstOrNull { it.id == nodeId } ?: return
+        val targetUserNode = if (clicked.role == "user") {
+            clicked
+        } else {
+            val parentId = clicked.parentId
+            if (parentId == null) null else nodes.firstOrNull { it.id == parentId && it.role == "user" }
+        }
+        if (targetUserNode == null) {
+            _state.update { it.copy(notice = "未找到对应的用户提问节点，无法二次编辑分叉") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    editBranchState = TreeEditBranchState(
+                        targetUserNodeId = targetUserNode.id,
+                        initialContent = targetUserNode.preview,
+                        isLoading = true
+                    )
+                )
+            }
+            val fullContent = sessionRepository.loadFullContent(conversationId, targetUserNode.id)
+                ?: targetUserNode.preview
+            _state.update { current ->
+                if (current.editBranchState?.targetUserNodeId != targetUserNode.id) {
+                    current
+                } else {
+                    current.copy(
+                        editBranchState = TreeEditBranchState(
+                            targetUserNodeId = targetUserNode.id,
+                            initialContent = fullContent,
+                            isLoading = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeEditBranch() {
+        _state.update { it.copy(editBranchState = null) }
+    }
+
     fun clearNotice() {
         _state.update { it.copy(notice = null) }
+    }
+
+    fun openAgentInspector(messageId: String) {
+        _state.update { it.copy(inspectingAgentMessageId = messageId) }
+    }
+
+    fun closeAgentInspector() {
+        if (!_state.value.isRerunningAgentStep) {
+            _state.update { it.copy(inspectingAgentMessageId = null, agentRerunStatus = null) }
+        }
+    }
+
+    fun getAvailableModels(): List<Pair<String, String>> =
+        settingsManager.getAvailableModelOptions()
+
+    fun getConnectedModels(): List<ConnectedModelOption> =
+        settingsManager.getAllConnectedModelOptions()
+
+    fun getActiveProviderId(): String = settingsManager.getActiveProviderId()
+
+    fun getDefaultModel(): String = settingsManager.getModel()
+
+    fun switchAgentStepBranch(messageId: String, targetStepId: String) {
+        val cid = _state.value.conversationId ?: return
+        viewModelScope.launch {
+            agentWorkflowRepository.switchActiveStepBranch(cid, messageId, targetStepId)
+                .onSuccess {
+                    _state.update { it.copy(notice = "已切换步骤分支并同步回答") }
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(notice = "切换分支失败：${err.message}") }
+                }
+        }
+    }
+
+    fun rerunAgentStep(messageId: String, request: AgentRerunRequest) {
+        val cid = _state.value.conversationId ?: return
+        if (_state.value.isRerunningAgentStep) return
+        viewModelScope.launch {
+            _state.update { it.copy(isRerunningAgentStep = true, agentRerunStatus = "正在准备从检查点回溯执行...") }
+            val result = agentWorkflowRepository.rerunFromStep(
+                conversationId = cid,
+                messageId = messageId,
+                targetStepId = request.targetStepId,
+                modelOverride = request.modelOverride,
+                providerIdOverride = request.providerIdOverride,
+                correctionNote = request.correctionNote,
+                editedOutput = request.editedOutput,
+                updatedItems = request.updatedItems,
+                resumeAfterTargetStep = request.resumeAfterTargetStep,
+                onProgress = { progress ->
+                    _state.update {
+                        it.copy(
+                            agentRerunStatus = progress.runningLabel
+                                ?: "已完成 ${progress.completedSteps.size} 步，正在保存新分支..."
+                        )
+                    }
+                }
+            )
+            result.onSuccess {
+                _state.update {
+                    it.copy(
+                        isRerunningAgentStep = false,
+                        agentRerunStatus = null,
+                        notice = "已生成新的步骤分支并更新回答"
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isRerunningAgentStep = false,
+                        agentRerunStatus = null,
+                        notice = "重跑失败：${err.message}"
+                    )
+                }
+            }
+        }
     }
 
     private suspend fun loadNodeDetail(
@@ -209,6 +415,17 @@ class ConversationTreeViewModel @Inject constructor(
     ): CompareNodeDetail {
         val fullContent = sessionRepository.loadFullContent(conversationId, layout.id) ?: layout.preview
         val reasoningEntry = sessionRepository.loadReasoningEntry(conversationId, layout.id)
+        var replyContent: String? = null
+        var replyModel: String? = null
+        if (layout.role == "user") {
+            val childAi = _state.value.graph.nodes
+                .filter { it.parentId == layout.id && it.role == "assistant" }
+                .let { list -> list.firstOrNull { it.isActive } ?: list.firstOrNull() }
+            if (childAi != null) {
+                replyContent = sessionRepository.loadFullContent(conversationId, childAi.id) ?: childAi.preview
+                replyModel = childAi.model
+            }
+        }
         val idx = layout.siblingIds.indexOf(layout.id).coerceAtLeast(0)
         val total = layout.siblingIds.size.coerceAtLeast(1)
         return CompareNodeDetail(
@@ -220,7 +437,9 @@ class ConversationTreeViewModel @Inject constructor(
             timestamp = layout.timestamp,
             isActive = layout.isActive,
             versionLabel = "分支 ${idx + 1}/$total",
-            model = layout.model
+            model = layout.model,
+            replyContent = replyContent,
+            replyModel = replyModel
         )
     }
 

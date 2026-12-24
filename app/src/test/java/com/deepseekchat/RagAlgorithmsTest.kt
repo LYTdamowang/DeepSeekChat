@@ -1,6 +1,8 @@
 package com.deepseekchat
 
+import com.deepseekchat.data.remote.DeepSeekApi
 import com.deepseekchat.util.SettingsManager
+import com.deepseekchat.util.toReadableAiText
 import com.deepseekchat.util.rag.ChineseTokenizer
 import com.deepseekchat.util.rag.EmbeddingClient
 import com.deepseekchat.util.rag.TextCleaner
@@ -104,5 +106,80 @@ class RagAlgorithmsTest {
         assertEquals("V4.1 Flash", SettingsManager.modelDisplayName("deepseek-v4-flash"))
         assertEquals("V4.1 Flash", SettingsManager.modelDisplayName("deepseek-flash"))
         assertEquals("V4 Pro", SettingsManager.modelDisplayName("deepseek-v4-pro"))
+        assertEquals("gpt-4o", SettingsManager.normalizeModelId("gpt-4o"))
+    }
+
+    @Test
+    fun stopwordFilteringAndLongQueryRetainCoreTerms() {
+        val longQuery = "请问一下你能不能帮我查一下文档里面关于星辰网关默认熔断阈值和端口18090的具体配置是什么"
+        val tokens = ChineseTokenizer.extractQueryTokens(longQuery)
+        assertTrue(tokens.contains("18090"))
+        assertTrue(tokens.contains("星辰"))
+        assertTrue(tokens.contains("熔断"))
+        assertFalse(tokens.contains("请问"))
+        assertFalse(tokens.contains("一下"))
+
+        val fts = ChineseTokenizer.buildFtsMatchQuery(longQuery)
+        assertNotNull(fts)
+        assertTrue(fts!!.contains("\"18090\""))
+        assertTrue(fts.contains("\"熔断\""))
+    }
+
+    @Test
+    fun calibratedOfflineScoreAndGateSuppressWeakMatches() {
+        val strongScore = ChineseTokenizer.computeCalibratedOfflineScore(bm25Raw = 3.5, coverage = 0.75, exactBonus = 0.8)
+        assertTrue(strongScore > 0.5 && strongScore < 0.99)
+        assertTrue(ChineseTokenizer.passesOfflineGate(bm25Raw = 3.5, coverage = 0.75, exactBonus = 0.8))
+
+        val weakScore = ChineseTokenizer.computeCalibratedOfflineScore(bm25Raw = 0.25, coverage = 0.1, exactBonus = 0.0)
+        assertTrue(weakScore < 0.2)
+        assertFalse(ChineseTokenizer.passesOfflineGate(bm25Raw = 0.25, coverage = 0.1, exactBonus = 0.0))
+    }
+
+    @Test
+    fun semanticBoundarySplitterPrefersSentenceBreak() {
+        val text = "第一段介绍网关鉴权方案与令牌过期时间规则。第二段详细介绍熔断器状态机转换逻辑与备用节点切换策略。" +
+            "第三段补充压测数据与延迟分位指标。"
+        val chunks = TextSplitter.splitText(text, chunkSize = 36, overlap = 8)
+        assertTrue(chunks.size >= 2)
+        assertTrue("Expected first chunk to end cleanly at sentence break, got: ${chunks[0]}", chunks[0].endsWith("。"))
+    }
+
+    @Test
+    fun apiUrlNormalizationSupportsOfficialRelayAndLocalOllama() {
+        assertEquals(
+            "https://api.deepseek.com/v1/chat/completions",
+            DeepSeekApi.normalizeChatCompletionsUrl("https://api.deepseek.com")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/chat/completions",
+            DeepSeekApi.normalizeChatCompletionsUrl("https://api.deepseek.com/v1/")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/models",
+            DeepSeekApi.normalizeModelsUrl("https://api.deepseek.com/v1/chat/completions")
+        )
+        assertEquals(
+            "https://relay.example.com/api/v3/chat/completions",
+            DeepSeekApi.normalizeChatCompletionsUrl("https://relay.example.com/api/v3")
+        )
+        assertEquals(
+            "http://192.168.1.20:11434/v1/models",
+            DeepSeekApi.normalizeModelsUrl("http://192.168.1.20:11434")
+        )
+        assertTrue(DeepSeekApi.isOfficialDeepSeekUrl("https://api.deepseek.com/v1"))
+        assertFalse(DeepSeekApi.isOfficialDeepSeekUrl("http://127.0.0.1:11434/v1"))
+    }
+
+    @Test
+    fun displayTextFormatterConvertsLatexFractionsRootsAndScripts() {
+        val formatted = "\\frac{a+b}{c} + \\sqrt{x} + x^2 + x_2 + H_{2}O + \\mathbb{R} + \\left(a\\right) \\rightarrow b".toReadableAiText()
+        assertTrue("Got: $formatted", formatted.contains("(a+b)/c"))
+        assertTrue("Got: $formatted", formatted.contains("√x"))
+        assertTrue("Got: $formatted", formatted.contains("x²"))
+        assertTrue("Got: $formatted", formatted.contains("x₂"))
+        assertTrue("Got: $formatted", formatted.contains("H₂O"))
+        assertTrue("Got: $formatted", formatted.contains("ℝ"))
+        assertTrue("Got: $formatted", formatted.contains("→ b"))
     }
 }

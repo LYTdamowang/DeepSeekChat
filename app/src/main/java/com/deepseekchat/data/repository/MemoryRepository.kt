@@ -120,14 +120,16 @@ class MemoryRepository @Inject constructor(
 
             val raw = withTimeoutOrNull(8_000L) {
                 val sb = StringBuilder()
+                val baseUrl = settingsManager.getBaseUrl()
+                val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
                 val req = ChatRequest(
-                    model = SettingsManager.MODEL_FLASH,
+                    model = settingsManager.getAuxiliaryModel(),
                     messages = listOf(MessageDto("user", prompt)),
                     stream = true,
-                    thinking = ThinkingConfig("disabled")
+                    thinking = if (isOfficial) ThinkingConfig("disabled") else null
                 )
                 runCatching {
-                    api.streamChat(apiKey, req).collect { ev ->
+                    api.streamChat(apiKey, req, baseUrl).collect { ev ->
                         if (ev is StreamEvent.Content) sb.append(ev.token)
                     }
                 }

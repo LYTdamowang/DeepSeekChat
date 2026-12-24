@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deepseekchat.ui.chat.ChatScreen
+import com.deepseekchat.ui.chat.PendingBranchEdit
 import com.deepseekchat.ui.knowledge.KnowledgeBaseScreen
 import com.deepseekchat.ui.memory.MemoryScreen
 import com.deepseekchat.ui.search.SearchScreen
@@ -28,7 +29,8 @@ private sealed class Screen {
     data class Chat(
         val id: String,
         val targetMessageId: String? = null,
-        val scrollRequestKey: Int = 0
+        val scrollRequestKey: Int = 0,
+        val pendingBranchEdit: PendingBranchEdit? = null
     ) : Screen()
     data class Tree(val conversationId: String) : Screen()
     object Search : Screen()
@@ -109,6 +111,13 @@ fun AppNavigation() {
                 conversationId = screen.id,
                 targetMessageId = screen.targetMessageId,
                 scrollRequestKey = screen.scrollRequestKey,
+                pendingBranchEdit = screen.pendingBranchEdit,
+                onBranchEditConsumed = { consumedKey ->
+                    val current = currentScreen
+                    if (current is Screen.Chat && current.pendingBranchEdit?.requestKey == consumedKey) {
+                        currentScreen = current.copy(pendingBranchEdit = null)
+                    }
+                },
                 onOpenSidebar = openDrawer,
                 onOpenSettings = { currentScreen = Screen.Settings },
                 onOpenTree = { currentScreen = Screen.Tree(screen.id) },
@@ -124,6 +133,18 @@ fun AppNavigation() {
                         id = conversationId,
                         targetMessageId = messageId,
                         scrollRequestKey = searchScrollRequestKey
+                    )
+                },
+                onEditAndBranch = { conversationId, targetUserMessageId, newContent ->
+                    searchScrollRequestKey += 1
+                    activeConversationId = conversationId
+                    currentScreen = Screen.Chat(
+                        id = conversationId,
+                        pendingBranchEdit = PendingBranchEdit(
+                            targetMessageId = targetUserMessageId,
+                            newContent = newContent,
+                            requestKey = searchScrollRequestKey
+                        )
                     )
                 }
             )

@@ -165,6 +165,7 @@ private fun CompareSelectorBar(
     onSwitchPair: (leftId: String, rightId: String) -> Unit
 ) {
     val candidates = compareState.candidateIds
+    val candidateInfos = compareState.candidates
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -176,6 +177,7 @@ private fun CompareSelectorBar(
             prefix = "A",
             selectedId = compareState.left.id,
             candidateIds = candidates,
+            candidateInfos = candidateInfos,
             onPick = { picked ->
                 val right = if (picked == compareState.right.id) compareState.left.id else compareState.right.id
                 onSwitchPair(picked, right)
@@ -186,6 +188,7 @@ private fun CompareSelectorBar(
             prefix = "B",
             selectedId = compareState.right.id,
             candidateIds = candidates,
+            candidateInfos = candidateInfos,
             onPick = { picked ->
                 val left = if (picked == compareState.left.id) compareState.right.id else compareState.left.id
                 onSwitchPair(left, picked)
@@ -200,11 +203,14 @@ private fun VersionPickerChip(
     prefix: String,
     selectedId: String,
     candidateIds: List<String>,
+    candidateInfos: List<CompareCandidateInfo>,
     onPick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
     val selectedIndex = candidateIds.indexOf(selectedId).coerceAtLeast(0)
+    val selectedInfo = candidateInfos.firstOrNull { it.id == selectedId }
+    val selectedModelTag = selectedInfo?.model?.takeIf { it.isNotBlank() }?.let { " · ${SettingsManager.modelDisplayName(it)}" }.orEmpty()
 
     Box(modifier = modifier) {
         Surface(
@@ -221,7 +227,7 @@ private fun VersionPickerChip(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "$prefix: 分支 ${selectedIndex + 1}/${candidateIds.size}",
+                    "$prefix: 分支 ${selectedIndex + 1}/${candidateIds.size}$selectedModelTag",
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -232,8 +238,29 @@ private fun VersionPickerChip(
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             candidateIds.forEachIndexed { index, id ->
+                val info = candidateInfos.firstOrNull { it.id == id }
+                val modelTag = info?.model?.takeIf { it.isNotBlank() }?.let { " · ${SettingsManager.modelDisplayName(it)}" }.orEmpty()
+                val activeTag = if (info?.isActive == true) " ✓" else ""
+                val preview = info?.preview?.takeIf { it.isNotBlank() }
                 DropdownMenuItem(
-                    text = { Text("分支 ${index + 1}/${candidateIds.size}") },
+                    text = {
+                        Column {
+                            Text(
+                                "分支 ${index + 1}/${candidateIds.size}$modelTag$activeTag",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (id == selectedId) FontWeight.Bold else FontWeight.Normal
+                            )
+                            if (preview != null) {
+                                Text(
+                                    preview,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    },
                     onClick = {
                         expanded = false
                         onPick(id)
@@ -349,11 +376,46 @@ private fun CompareColumn(
             }
 
             if (node.role == "user") {
-                Text(
-                    text = node.content,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Text(
+                            "用户提问",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = node.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                if (!node.replyContent.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(8.dp))
+                    val replyLabel = if (!node.replyModel.isNullOrBlank()) {
+                        "对应 AI 回复 · ${SettingsManager.modelDisplayName(node.replyModel)}"
+                    } else {
+                        "对应 AI 回复"
+                    }
+                    Text(
+                        replyLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    MarkdownMessage(
+                        content = node.replyContent.toReadableAiText(),
+                        isStreaming = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             } else {
                 MarkdownMessage(
                     content = node.content.toReadableAiText(),

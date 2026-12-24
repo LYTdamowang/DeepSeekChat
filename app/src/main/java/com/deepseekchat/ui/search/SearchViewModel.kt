@@ -6,6 +6,7 @@ import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.repository.SessionRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +40,7 @@ class SearchViewModel @Inject constructor(
 
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
+            delay(150)
             sessionRepository.searchMessages(query).collect { results ->
                 _state.update { it.copy(results = results, isSearching = false) }
             }

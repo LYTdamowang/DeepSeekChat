@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import com.deepseekchat.data.local.entity.MessageContentEntity
 import com.deepseekchat.data.local.entity.MessageNodeEntity
+import com.deepseekchat.data.local.entity.MessageSearchEntity
 import com.deepseekchat.data.local.entity.NodeArtifactEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -328,11 +329,63 @@ interface MessageDao {
         JOIN message_contents c ON c.id = n.contentId
         WHERE n.isArchived = 0
           AND n.isHidden = 0
-          AND n.preview LIKE '%' || :query || '%'
+          AND (
+              n.preview LIKE '%' || :query || '%'
+              OR (c.text IS NOT NULL AND c.text LIKE '%' || :query || '%')
+          )
         ORDER BY n.timestamp DESC
         """
     )
     fun searchRows(query: String): Flow<List<MessageNodeRow>>
+
+    @Query(
+        """
+        SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
+               n.contentId, n.preview, n.contentLength, n.timestamp,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
+               c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
+        FROM message_search_entries s
+        JOIN message_search_fts f ON s.rowid = f.docid
+        JOIN message_nodes n ON n.id = s.nodeId
+        JOIN message_contents c ON c.id = n.contentId
+        WHERE message_search_fts MATCH :ftsQuery
+          AND n.isArchived = 0
+          AND n.isHidden = 0
+        ORDER BY n.timestamp DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchRowsFts(ftsQuery: String, limit: Int = 100): List<MessageNodeRow>
+
+    @Query(
+        """
+        SELECT n.id, n.conversationId, n.parentId, n.activeChildId, n.role,
+               n.contentId, n.preview, n.contentLength, n.timestamp,
+               n.isArchived, n.isHidden, n.branchIndex, n.model,
+               c.storageType, c.text, c.relativePath, c.byteSize, c.sha256
+        FROM message_nodes n
+        JOIN message_contents c ON c.id = n.contentId
+        LEFT JOIN message_search_entries s ON s.nodeId = n.id
+        WHERE s.nodeId IS NULL
+          AND n.isArchived = 0
+          AND n.isHidden = 0
+        ORDER BY n.timestamp DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getUnindexedVisibleNodeRows(limit: Int = 300): List<MessageNodeRow>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSearchEntry(entry: MessageSearchEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSearchEntries(entries: List<MessageSearchEntity>)
+
+    @Query("DELETE FROM message_search_entries WHERE nodeId IN (:nodeIds)")
+    suspend fun deleteSearchEntriesByNodeIds(nodeIds: List<String>)
+
+    @Query("DELETE FROM message_search_entries WHERE conversationId = :conversationId")
+    suspend fun deleteSearchEntriesByConversation(conversationId: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertNode(node: MessageNodeEntity)
@@ -483,6 +536,25 @@ interface MessageDao {
         contentId: String,
         preview: String,
         contentLength: Int
+    )
+
+    @Query(
+        """
+        UPDATE message_nodes
+        SET contentId = :contentId,
+            preview = :preview,
+            contentLength = :contentLength,
+            model = COALESCE(:model, model)
+        WHERE conversationId = :conversationId AND id = :messageId
+        """
+    )
+    suspend fun updateNodeContentAndModel(
+        conversationId: String,
+        messageId: String,
+        contentId: String,
+        preview: String,
+        contentLength: Int,
+        model: String?
     )
 
     @Query("SELECT COUNT(*) FROM message_nodes WHERE conversationId = :conversationId AND role = :role AND ((:parentId IS NULL AND parentId IS NULL) OR parentId = :parentId)")

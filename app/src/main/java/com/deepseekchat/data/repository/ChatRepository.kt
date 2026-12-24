@@ -153,7 +153,9 @@ class ChatRepository @Inject constructor(
             val effectiveModel = SettingsManager.normalizeModelId(
                 modelOverride?.takeIf { it.isNotBlank() } ?: settingsManager.getModel()
             )
-            val systemPrompt = buildSystemPrompt(conversation, effectiveModel, conversationId)
+            val baseUrl = settingsManager.getBaseUrl()
+            val isOfficial = DeepSeekApi.isOfficialDeepSeekUrl(baseUrl)
+            val systemPrompt = buildSystemPrompt(conversation, effectiveModel, conversationId, isOfficial)
             val maxTokens = settingsManager.getModelMaxTokens(effectiveModel)
 
             var activeMessages = if (useBranchParent) {
@@ -192,7 +194,7 @@ class ChatRepository @Inject constructor(
                 } else {
                     activeMessages.lastOrNull { it.role == "user" && !it.isHidden }?.content.orEmpty()
                 }
-                if (rawQuestion.isNotBlank()) {
+                if (rawQuestion.isNotBlank() && !knowledgeRepository.isChitChatOrMetaQuery(rawQuestion)) {
                     onRagStatus("正在检索个人知识库...")
                     val historyBeforeQuestion = activeMessages.dropLast(1)
                     val searchQuery = knowledgeRepository.rewriteQueryIfNeeded(
@@ -200,14 +202,34 @@ class ChatRepository @Inject constructor(
                         userQuestion = rawQuestion,
                         recentMessages = historyBeforeQuestion
                     )
-                    val ragOutcome = knowledgeRepository.search(searchQuery, selectedKbIds)
+                    var ragOutcome = knowledgeRepository.search(searchQuery, selectedKbIds)
+                    if (ragOutcome.hits.isEmpty()) {
+                        onRagStatus("未直接命中，正在扩展同义词补搜...")
+                        val expandedQuery = knowledgeRepository.expandQueryForFallback(apiKey, rawQuestion)
+                        if (expandedQuery != null && expandedQuery != searchQuery) {
+                            ragOutcome = knowledgeRepository.search(expandedQuery, selectedKbIds)
+                        }
+                    }
                     ragHits = ragOutcome.hits
                     if (ragHits.isNotEmpty()) {
                         val ragPrompt = knowledgeRepository.formatPromptContext(ragHits)
                         messages = injectRagContextIntoMessages(messages, ragPrompt)
+                        onRagStatus(null)
+                        ragOutcome.notice?.let { onRagNotice(it) }
+                    } else {
+                        onRagStatus(null)
+                        if (settingsManager.isRagStrictMode()) {
+                            messages = injectRagContextIntoMessages(
+                                messages,
+                                knowledgeRepository.formatStrictMissPrompt()
+                            )
+                            onRagNotice("严格模式：当前知识库未命中相关片段")
+                        } else {
+                            val missNotice = ragOutcome.notice
+                                ?: "知识库未命中高相关片段，已按通用模式回答"
+                            onRagNotice(missNotice)
+                        }
                     }
-                    onRagStatus(null)
-                    ragOutcome.notice?.let { onRagNotice(it) }
                 }
             }
 
@@ -217,15 +239,24 @@ class ChatRepository @Inject constructor(
 
             val effort = settingsManager.getReasoningEffort()
             val reasoningEnabled = effort != null && effort != "off"
+            val temperature = if (isOfficial && reasoningEnabled) null else settingsManager.getTemperature()
+            val topP = if (isOfficial && reasoningEnabled) null else settingsManager.getTopP()
             val request = ChatRequest(
                 model = effectiveModel,
                 messages = messages,
                 stream = true,
-                thinking = if (reasoningEnabled) ThinkingConfig("enabled") else ThinkingConfig("disabled"),
-                reasoningEffort = if (reasoningEnabled) effort else null
+                thinking = when {
+                    isOfficial -> if (reasoningEnabled) ThinkingConfig("enabled") else ThinkingConfig("disabled")
+                    reasoningEnabled -> ThinkingConfig("enabled")
+                    else -> null
+                },
+                reasoningEffort = if (reasoningEnabled) effort else null,
+                temperature = temperature,
+                topP = topP,
+                maxTokens = settingsManager.getMaxOutputTokens()
             )
 
-            api.streamChat(apiKey, request).collect { event ->
+            api.streamChat(apiKey, request, baseUrl).collect { event ->
                 when (event) {
                     is StreamEvent.Content -> contentBuilder.append(event.token)
                     is StreamEvent.Reasoning -> Unit
@@ -297,7 +328,8 @@ class ChatRepository @Inject constructor(
     private suspend fun buildSystemPrompt(
         conversation: ConversationEntity?,
         model: String,
-        conversationId: String
+        conversationId: String,
+        isOfficial: Boolean = true
     ): String {
         val effort = settingsManager.getReasoningEffort() ?: "off"
         val isCharacter = conversation?.type == "character" || !conversation?.characterPrompt.isNullOrBlank()
@@ -306,8 +338,12 @@ class ChatRepository @Inject constructor(
         } else {
             val today = java.text.SimpleDateFormat("yyyy-MM-dd EEEE", java.util.Locale.getDefault())
                 .format(java.util.Date())
-            "You are $model running on DeepSeek API. Today is $today. " +
-                "Reasoning mode: $effort. Answer concisely and accurately."
+            val identity = if (isOfficial) {
+                "You are $model running on DeepSeek API."
+            } else {
+                "You are $model."
+            }
+            "$identity Today is $today. Reasoning mode: $effort. Answer concisely and accurately."
         }
         val memoryBlock = memoryRepository.getPromptMemoryBlock(
             isCharacterConversation = isCharacter,

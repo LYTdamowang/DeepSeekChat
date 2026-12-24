@@ -10,11 +10,13 @@ import com.deepseekchat.data.local.entity.ConversationEntity
 import com.deepseekchat.data.local.entity.MessageContentEntity
 import com.deepseekchat.data.local.entity.MessageEntity
 import com.deepseekchat.data.local.entity.MessageNodeEntity
+import com.deepseekchat.data.local.entity.MessageSearchEntity
 import com.deepseekchat.data.local.entity.NodeArtifactEntity
 import com.deepseekchat.util.ContentStore
 import com.deepseekchat.util.DeepSeekFormatImporter
 import com.deepseekchat.util.ImportedArtifact
 import com.deepseekchat.util.ReasoningStorage
+import com.deepseekchat.util.rag.ChineseTokenizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -152,6 +154,50 @@ class SessionRepository @Inject constructor(
             messageId = messageId,
             model = model
         )
+    }
+
+    suspend fun updateAssistantMessageContent(
+        conversationId: String,
+        messageId: String,
+        newContent: String,
+        model: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val existing = messageDao.getRowById(conversationId, messageId) ?: return@withContext
+        val oldContentId = existing.contentId
+        val stored = contentStore.storeText(newContent)
+        val now = System.currentTimeMillis()
+        try {
+            db.withTransaction {
+                messageDao.upsertContent(stored.entity)
+                messageDao.updateNodeContentAndModel(
+                    conversationId = conversationId,
+                    messageId = messageId,
+                    contentId = stored.entity.id,
+                    preview = stored.entity.preview,
+                    contentLength = newContent.length,
+                    model = model
+                )
+                if (!existing.isHidden && newContent.isNotBlank()) {
+                    messageDao.upsertSearchEntry(
+                        MessageSearchEntity(
+                            nodeId = messageId,
+                            conversationId = conversationId,
+                            tokenizedText = ChineseTokenizer.tokenizeForIndex(newContent)
+                        )
+                    )
+                }
+                conversationDao.touch(conversationId, now)
+            }
+        } catch (e: Exception) {
+            contentStore.delete(stored.entity)
+            throw e
+        }
+        val unreferenced = messageDao.getUnreferencedContentIds(listOf(oldContentId))
+        if (unreferenced.isNotEmpty()) {
+            val rowsToClean = messageDao.getContentsByIds(unreferenced)
+            messageDao.deleteContents(unreferenced)
+            rowsToClean.forEach { contentStore.delete(it) }
+        }
     }
 
     suspend fun createBranchFromMessage(
@@ -364,6 +410,7 @@ class SessionRepository @Inject constructor(
                 messageDao.getContentsByIds(candidateContentIds)
             }
             val deletedContentIds = db.withTransaction {
+                messageDao.deleteSearchEntriesByConversation(conversationId)
                 messageDao.deleteArtifactsByConversation(conversationId)
                 messageDao.deleteNodesByConversation(conversationId)
                 conversationDao.deleteById(conversationId)
@@ -437,11 +484,41 @@ class SessionRepository @Inject constructor(
                 }
                 unreferencedContents.forEach { contentStore.delete(it) }
             }
+            backfillMissingSearchEntries()
+        }
+
+    suspend fun backfillMissingSearchEntries(batchSize: Int = 300) =
+        withContext(Dispatchers.IO) {
+            val unindexed = messageDao.getUnindexedVisibleNodeRows(batchSize)
+            if (unindexed.isEmpty()) return@withContext
+            val entries = unindexed.map { row ->
+                val fullText = contentStore.read(row)
+                MessageSearchEntity(
+                    nodeId = row.id,
+                    conversationId = row.conversationId,
+                    tokenizedText = ChineseTokenizer.tokenizeForIndex(fullText)
+                )
+            }
+            db.withTransaction {
+                messageDao.upsertSearchEntries(entries)
+            }
         }
 
     fun searchMessages(query: String): Flow<List<MessageEntity>> =
-        messageDao.searchRows(query).map { rows ->
-            withContext(Dispatchers.IO) { rows.toMessages(lazy = true) }
+        messageDao.searchRows(query).map { exactRows ->
+            withContext(Dispatchers.IO) {
+                val ftsQuery = ChineseTokenizer.buildFtsMatchQuery(query)
+                val ftsRows = if (ftsQuery != null) {
+                    runCatching { messageDao.searchRowsFts(ftsQuery, limit = 100) }
+                        .getOrElse { emptyList() }
+                } else {
+                    emptyList()
+                }
+                val merged = (ftsRows + exactRows)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.timestamp }
+                merged.toMessages(lazy = true)
+            }
         }
 
     suspend fun deleteMessagesSince(conversationId: String, sinceTimestamp: Long) =
@@ -740,6 +817,15 @@ class SessionRepository @Inject constructor(
             db.withTransaction {
                 messageDao.upsertContent(stored.entity)
                 messageDao.upsertNode(node)
+                if (!isHidden && content.isNotBlank()) {
+                    messageDao.upsertSearchEntry(
+                        MessageSearchEntity(
+                            nodeId = nodeId,
+                            conversationId = conversationId,
+                            tokenizedText = ChineseTokenizer.tokenizeForIndex(content)
+                        )
+                    )
+                }
                 if (makeActive) {
                     parentId?.let { messageDao.updateActiveChild(conversationId, it, nodeId) }
                     conversationDao.updateRootAndActiveLeaf(
@@ -1337,8 +1423,10 @@ class SessionRepository @Inject constructor(
 
     private suspend fun deleteRows(conversationId: String, rows: List<MessageNodeRow>) {
         if (rows.isEmpty()) return
+        val nodeIds = rows.map { it.id }
         val deletedContentIds = db.withTransaction {
-            messageDao.deleteNodes(conversationId, rows.map { it.id })
+            messageDao.deleteSearchEntriesByNodeIds(nodeIds)
+            messageDao.deleteNodes(conversationId, nodeIds)
             val contentIds = rows.map { it.contentId }.distinct()
             val unreferencedContentIds = if (contentIds.isEmpty()) {
                 emptyList()
