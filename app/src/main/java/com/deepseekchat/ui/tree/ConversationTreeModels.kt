@@ -13,7 +13,9 @@ data class TreeNodeInput(
     val isHidden: Boolean = false,
     val isArchived: Boolean = false,
     val branchIndex: Int = 0,
-    val model: String? = null
+    val model: String? = null,
+    val agentStepCount: Int = 0,
+    val agentBranchCount: Int = 1
 )
 
 data class TreeNodeLayout(
@@ -27,7 +29,9 @@ data class TreeNodeLayout(
     val lane: Int,
     val childrenIds: List<String>,
     val siblingIds: List<String>,
-    val model: String? = null
+    val model: String? = null,
+    val agentStepCount: Int = 0,
+    val agentBranchCount: Int = 1
 )
 
 data class TreeEdge(
@@ -131,7 +135,9 @@ object ConversationTreeBuilder {
                     lane = lane,
                     childrenIds = children.map { it.id },
                     siblingIds = siblings,
-                    model = node.model
+                    model = node.model,
+                    agentStepCount = node.agentStepCount,
+                    agentBranchCount = node.agentBranchCount
                 )
             )
 

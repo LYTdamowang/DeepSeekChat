@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.deepseekchat.data.local.AppDatabase
 import com.deepseekchat.data.local.entity.ConversationEntity
+import com.deepseekchat.data.local.entity.AgentStepEntity
 import com.deepseekchat.data.local.entity.KbChunkEntity
 import com.deepseekchat.data.local.entity.KbDocumentEntity
 import com.deepseekchat.data.local.entity.KnowledgeBaseEntity
@@ -734,7 +735,7 @@ class PlanAutomationTest {
         v1Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .allowMainThreadQueries()
             .build()
         try {
@@ -743,6 +744,13 @@ class PlanAutomationTest {
             assertEquals(1, legacyMessages.size)
             assertEquals("legacy user message", legacyMessages.first().content)
             assertNull(legacyMessages.first().model)
+
+            // Verify v3 chat full-text search finds keywords deep inside >16KB file-backed messages
+            repo.backfillMissingSearchEntries()
+            val longBody = "开篇说明。" + "填充段落。".repeat(4_000) + "尾部唯一秘钥TOKEN_DEEP_SEARCH_9981"
+            val savedLong = repo.saveMessage("c1", "assistant", longBody)
+            val searchHits = repo.searchMessages("TOKEN_DEEP_SEARCH_9981").first()
+            assertTrue(searchHits.any { it.id == savedLong.id })
 
             val kb = KnowledgeBaseEntity("kb1", "技术资料", "", 1L, 1L)
             val doc = KbDocumentEntity("d1", "kb1", "spec.md", "text/markdown", 1, 20, false, 1L)
@@ -770,6 +778,28 @@ class PlanAutomationTest {
             val memory = MemoryCardEntity("mem1", "技术栈", "优先使用 Kotlin", true, null, 1L, 1L)
             migratedDb.memoryDao().upsertMemory(memory)
             assertEquals(1, migratedDb.memoryDao().getEnabledMemories().size)
+
+            // Verify v4 agent_steps persistence and FK cascade deletion on prune
+            val agentStep = AgentStepEntity(
+                id = "st-1",
+                messageId = savedLong.id,
+                conversationId = "c1",
+                parentStepId = null,
+                branchIndex = 0,
+                stepIndex = 1,
+                stepType = "tool",
+                title = "精确计算",
+                toolName = "calculate_and_time",
+                model = "deepseek-flash",
+                outputText = "2 + 3 = 5",
+                isActive = true,
+                createdAt = 10L
+            )
+            migratedDb.agentStepDao().upsertStep(agentStep)
+            assertEquals(1, migratedDb.agentStepDao().getStepsForMessageOnce(savedLong.id).size)
+
+            repo.pruneBranch("c1", savedLong.id).getOrThrow()
+            assertEquals(0, migratedDb.agentStepDao().getStepsForMessageOnce(savedLong.id).size)
         } finally {
             migratedDb.close()
             dbFile.delete()

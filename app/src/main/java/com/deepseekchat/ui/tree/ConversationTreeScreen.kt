@@ -26,8 +26,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.deepseekchat.ui.components.AgentStepInspectorSheet
 import com.deepseekchat.util.SettingsManager
 import com.deepseekchat.util.normalizeForDisplay
 import java.text.SimpleDateFormat
@@ -75,6 +79,7 @@ fun ConversationTreeScreen(
     conversationId: String,
     onBack: () -> Unit,
     onBranchActivated: (conversationId: String, targetMessageId: String) -> Unit,
+    onEditAndBranch: (conversationId: String, targetUserMessageId: String, newContent: String) -> Unit = { _, _, _ -> },
     viewModel: ConversationTreeViewModel = hiltViewModel()
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -117,6 +122,58 @@ fun ConversationTreeScreen(
         )
     }
 
+    if (state.editBranchState != null) {
+        val editState = state.editBranchState!!
+        var editText by remember(editState.targetUserNodeId, editState.isLoading) {
+            mutableStateOf(editState.initialContent)
+        }
+        AlertDialog(
+            onDismissRequest = { viewModel.closeEditBranch() },
+            title = { Text("编辑消息并创建新分支") },
+            text = {
+                if (editState.isLoading) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                        Text("正在加载原文...", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "保留原提问与原回复，修改或补充后将在此节点创建新分支并生成新回复。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = editText,
+                            onValueChange = { editText = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 3
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !editState.isLoading && editText.isNotBlank(),
+                    onClick = {
+                        val targetId = editState.targetUserNodeId
+                        val finalContent = editText
+                        viewModel.closeEditBranch()
+                        onEditAndBranch(conversationId, targetId, finalContent)
+                    }
+                ) {
+                    Text("创建分支并回复")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.closeEditBranch() }) { Text("取消") }
+            }
+        )
+    }
+
     if (state.compareState != null) {
         BranchCompareDialog(
             compareState = state.compareState!!,
@@ -126,12 +183,29 @@ fun ConversationTreeScreen(
             },
             onActivateBranch = { nodeId ->
                 viewModel.closeCompare()
-                viewModel.activateNode(nodeId) {
-                    onBranchActivated(conversationId, nodeId)
-                }
+                viewModel.activateNode(nodeId, stayInTree = true)
             },
             onPruneBranch = { nodeId ->
                 viewModel.pruneBranch(nodeId)
+            }
+        )
+    }
+
+    state.inspectingAgentMessageId?.let { inspectingId ->
+        val inspectedSteps = state.agentStepsByMessage[inspectingId].orEmpty()
+        AgentStepInspectorSheet(
+            steps = inspectedSteps,
+            availableModels = viewModel.getConnectedModels(),
+            currentDefaultModel = viewModel.getDefaultModel(),
+            currentProviderId = viewModel.getActiveProviderId(),
+            isRerunning = state.isRerunningAgentStep,
+            rerunStatusText = state.agentRerunStatus,
+            onDismiss = { viewModel.closeAgentInspector() },
+            onSwitchBranch = { targetStepId ->
+                viewModel.switchAgentStepBranch(inspectingId, targetStepId)
+            },
+            onRerun = { req ->
+                viewModel.rerunAgentStep(inspectingId, req)
             }
         )
     }
@@ -219,16 +293,26 @@ fun ConversationTreeScreen(
 
                     val selectedNode = state.graph.nodes.firstOrNull { it.id == state.selectedNodeId }
                     if (selectedNode != null) {
+                        val canEditBranch = selectedNode.role == "user" ||
+                            (selectedNode.parentId != null &&
+                                state.graph.nodes.any { it.id == selectedNode.parentId && it.role == "user" })
                         HorizontalDivider()
                         SelectedNodeInspector(
                             node = selectedNode,
                             isWorking = state.isWorking,
+                            canEditBranch = canEditBranch,
+                            onEditBranch = { viewModel.openEditBranch(selectedNode.id) },
                             onActivate = {
-                                viewModel.activateNode(selectedNode.id) {
+                                if (selectedNode.isActive) {
                                     onBranchActivated(conversationId, selectedNode.id)
+                                } else {
+                                    viewModel.activateNode(selectedNode.id, stayInTree = true)
                                 }
                             },
                             onCompare = { viewModel.openSiblingCompare(selectedNode.id) },
+                            onOpenAgentSteps = if (selectedNode.role == "assistant" && selectedNode.agentStepCount > 0) {
+                                { viewModel.openAgentInspector(selectedNode.id) }
+                            } else null,
                             onPrune = { pruneTarget = selectedNode }
                         )
                     }
@@ -436,6 +520,15 @@ private fun TreeNodeCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (!isUser && node.agentStepCount > 0) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (node.agentBranchCount > 1) "⚡${node.agentStepCount}步·${node.agentBranchCount}版" else "⚡${node.agentStepCount}步",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
                 Spacer(Modifier.weight(1f))
                 if (node.isActive) {
                     Box(
@@ -462,8 +555,11 @@ private fun TreeNodeCard(
 private fun SelectedNodeInspector(
     node: TreeNodeLayout,
     isWorking: Boolean,
+    canEditBranch: Boolean,
+    onEditBranch: () -> Unit,
     onActivate: () -> Unit,
     onCompare: () -> Unit,
+    onOpenAgentSteps: (() -> Unit)? = null,
     onPrune: () -> Unit
 ) {
     val timeFormat = remember { SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()) }
@@ -506,20 +602,69 @@ private fun SelectedNodeInspector(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = onActivate,
-                    enabled = !isWorking,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        if (node.isActive) "定位到此" else "切到此分支",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1
-                    )
-                }
+                if (node.isActive) {
+                    Button(
+                        onClick = onEditBranch,
+                        enabled = !isWorking && canEditBranch,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Edit, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (node.role == "user") "编辑分叉" else "改提问分叉",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    }
 
+                    OutlinedButton(
+                        onClick = onActivate,
+                        enabled = !isWorking,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "定位到聊天",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = onActivate,
+                        enabled = !isWorking,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "切到此分支",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onEditBranch,
+                        enabled = !isWorking && canEditBranch,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Edit, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (node.role == "user") "编辑分叉" else "改提问分叉",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedButton(
                     onClick = onCompare,
                     enabled = !isWorking && hasSiblings,
@@ -528,6 +673,28 @@ private fun SelectedNodeInspector(
                     Icon(Icons.AutoMirrored.Filled.CompareArrows, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("A/B 对比", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+
+                if (onOpenAgentSteps != null) {
+                    OutlinedButton(
+                        onClick = onOpenAgentSteps,
+                        enabled = !isWorking,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                    ) {
+                        Icon(
+                            Icons.Default.Bolt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            "${node.agentStepCount}步",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 OutlinedButton(

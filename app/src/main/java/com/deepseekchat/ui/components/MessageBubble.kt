@@ -17,17 +17,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -65,8 +66,6 @@ fun MessageBubble(
     onNextVersion: (() -> Unit)? = null,
     onCopyFull: (() -> Unit)? = null,
     onEditRequest: (() -> Unit)? = null,
-    onRegenerate: (() -> Unit)? = null,
-    onRegenerateWithModel: (() -> Unit)? = null,
     onOpenTree: (() -> Unit)? = null,
     onSaveToMemory: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -164,22 +163,25 @@ fun MessageBubble(
                         )
                     }
                     if (editCount > 0) {
-                        IconButton(
-                            onClick = { onPrevVersion?.invoke() },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Text("<", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Text(
-                            text = "$displayNumber/$totalVersions",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Spacer(Modifier.width(6.dp))
+                        BranchVersionPill(
+                            displayNumber = displayNumber,
+                            totalVersions = totalVersions,
+                            onPrev = { onPrevVersion?.invoke() },
+                            onNext = { onNextVersion?.invoke() }
                         )
+                    }
+                    if (onEditRequest != null) {
                         IconButton(
-                            onClick = { onNextVersion?.invoke() },
+                            onClick = onEditRequest,
                             modifier = Modifier.size(28.dp)
                         ) {
-                            Text(">", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Icon(
+                                Icons.Filled.Edit,
+                                contentDescription = "编辑并创建分支",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.size(15.dp)
+                            )
                         }
                     }
                     IconButton(
@@ -210,10 +212,21 @@ fun MessageBubble(
                                 text = {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(Icons.Filled.Edit, null, Modifier.size(16.dp))
-                                        Text(" 修改", modifier = Modifier.padding(start = 8.dp))
+                                        Text(" 编辑并创建分支", modifier = Modifier.padding(start = 8.dp))
                                     }
                                 },
                                 onClick = { expanded = false; onEditRequest() }
+                            )
+                        }
+                        if (onOpenTree != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.AutoMirrored.Filled.CompareArrows, null, Modifier.size(16.dp))
+                                        Text(" 查看分支图谱", modifier = Modifier.padding(start = 8.dp))
+                                    }
+                                },
+                                onClick = { expanded = false; onOpenTree() }
                             )
                         }
                         if (onSaveToMemory != null) {
@@ -230,30 +243,20 @@ fun MessageBubble(
                     }
                 }
             } else {
-                if (onCopyFull != null || onRegenerate != null || timestamp > 0 || editCount > 0) {
+                if (onCopyFull != null || timestamp > 0 || editCount > 0 || onSaveToMemory != null) {
                     var aiMenuExpanded by remember { mutableStateOf(false) }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(top = 2.dp)
                     ) {
                         if (editCount > 0) {
-                            IconButton(
-                                onClick = { onPrevVersion?.invoke() },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Text("<", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Text(
-                                text = "$displayNumber/$totalVersions",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            BranchVersionPill(
+                                displayNumber = displayNumber,
+                                totalVersions = totalVersions,
+                                onPrev = { onPrevVersion?.invoke() },
+                                onNext = { onNextVersion?.invoke() }
                             )
-                            IconButton(
-                                onClick = { onNextVersion?.invoke() },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Text(">", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
+                            Spacer(Modifier.width(4.dp))
                         }
                         if (onCopyFull != null) {
                             IconButton(onClick = onCopyFull, modifier = Modifier.size(28.dp)) {
@@ -262,20 +265,13 @@ fun MessageBubble(
                                     modifier = Modifier.size(15.dp))
                             }
                         }
-                        if (onRegenerate != null) {
-                            IconButton(onClick = onRegenerate, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "重新生成",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                    modifier = Modifier.size(16.dp))
-                            }
-                        }
-                        if (onRegenerateWithModel != null || onSaveToMemory != null || (editCount > 0 && onOpenTree != null)) {
+                        if (onSaveToMemory != null || (editCount > 0 && onOpenTree != null)) {
                             Box {
                                 IconButton(
                                     onClick = { aiMenuExpanded = true },
                                     modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Filled.MoreVert, contentDescription = "更多分支操作",
+                                    Icon(Icons.Filled.MoreVert, contentDescription = "更多操作",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                                         modifier = Modifier.size(15.dp))
                                 }
@@ -283,28 +279,6 @@ fun MessageBubble(
                                     expanded = aiMenuExpanded,
                                     onDismissRequest = { aiMenuExpanded = false }
                                 ) {
-                                    if (onRegenerate != null) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Filled.Refresh, null, Modifier.size(16.dp))
-                                                    Text(" 重新生成", modifier = Modifier.padding(start = 8.dp))
-                                                }
-                                            },
-                                            onClick = { aiMenuExpanded = false; onRegenerate() }
-                                        )
-                                    }
-                                    if (onRegenerateWithModel != null) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Filled.Tune, null, Modifier.size(16.dp))
-                                                    Text(" 换模型重答", modifier = Modifier.padding(start = 8.dp))
-                                                }
-                                            },
-                                            onClick = { aiMenuExpanded = false; onRegenerateWithModel() }
-                                        )
-                                    }
                                     if (onSaveToMemory != null) {
                                         DropdownMenuItem(
                                             text = {
@@ -353,6 +327,61 @@ fun MessageBubble(
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer
             )
+        }
+    }
+}
+
+@Composable
+private fun BranchVersionPill(
+    displayNumber: Int,
+    totalVersions: Int,
+    onPrev: () -> Unit,
+    onNext: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onPrev),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    contentDescription = "上一分支",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = "分支 $displayNumber/$totalVersions",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 2.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onNext),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "下一分支",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
     }
 }

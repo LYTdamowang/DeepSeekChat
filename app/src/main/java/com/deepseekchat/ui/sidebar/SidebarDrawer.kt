@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.deepseekchat.data.local.entity.ConversationEntity
+import kotlinx.serialization.json.Json
 
 @Composable
 fun SidebarDrawer(
@@ -551,8 +552,21 @@ private fun getInstalledVersionName(context: Context): String {
     }
 }
 
+private val sidebarProfileJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
 private fun parseProfileJson(json: String?): List<Pair<String, String>> {
     if (json.isNullOrBlank()) return emptyList()
+    val parsed = runCatching { sidebarProfileJson.decodeFromString<CharacterProfile>(json) }.getOrNull()
+    if (parsed != null) {
+        return buildList {
+            if (parsed.name.isNotBlank()) add("姓名" to parsed.name)
+            if (parsed.gender.isNotBlank()) add("性别" to parsed.gender)
+            if (parsed.age.isNotBlank()) add("年龄" to parsed.age)
+            if (parsed.relationship.isNotBlank()) add("关系" to parsed.relationship)
+            if (parsed.personality.isNotBlank()) add("性格" to parsed.personality)
+            if (parsed.extra.isNotBlank()) add("其他" to parsed.extra)
+        }
+    }
     val labelMap = mapOf(
         "name" to "姓名", "gender" to "性别", "age" to "年龄",
         "relationship" to "关系", "personality" to "性格", "extra" to "其他"

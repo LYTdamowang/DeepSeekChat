@@ -30,7 +30,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
+@Serializable
 data class CharacterProfile(
     val name: String = "",
     val gender: String = "",
@@ -148,13 +152,19 @@ fun CharacterCreateDialog(
     }
 }
 
+private val profileJsonCodec = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+}
+
 private fun buildProfileJson(name: String, gender: String, age: String, relationship: String, personality: String, extra: String): String {
-    val parts = mutableListOf<String>()
-    parts.add("\"name\":\"${name.replace("\"", "\\\"")}\"")
-    if (gender.isNotBlank()) parts.add("\"gender\":\"${gender.replace("\"", "\\\"")}\"")
-    if (age.isNotBlank()) parts.add("\"age\":\"${age.replace("\"", "\\\"")}\"")
-    if (relationship.isNotBlank()) parts.add("\"relationship\":\"${relationship.replace("\"", "\\\"")}\"")
-    if (personality.isNotBlank()) parts.add("\"personality\":\"${personality.replace("\"", "\\\"")}\"")
-    if (extra.isNotBlank()) parts.add("\"extra\":\"${extra.replace("\"", "\\\"")}\"")
-    return "{${parts.joinToString(",")}}"
+    val profile = CharacterProfile(
+        name = name.trim(),
+        gender = gender.trim(),
+        age = age.trim(),
+        relationship = relationship.trim(),
+        personality = personality.trim(),
+        extra = extra.trim()
+    )
+    return profileJsonCodec.encodeToString(profile)
 }
